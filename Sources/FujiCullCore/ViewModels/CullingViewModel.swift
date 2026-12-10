@@ -1,0 +1,1493 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import SwiftUI
+
+@MainActor
+public final class CullingViewModel: ObservableObject {
+    // MARK: - Folder Configuration
+    @Published public var editingRoot: URL?
+    @Published public var finalRoot: URL?
+    @Published public var currentShootFolder: URL?
+    @Published public var candidateShootFolders: [URL] = []
+
+    // MARK: - Scanned Pairs & Selection
+    @Published public var pairs: [PhotoPair] = []
+    @Published public var selectedPairID: String?
+
+    // MARK: - Staged Flagging, Filtering & Undo
+    @Published public var decisions: [String: CullFlag] = [:]
+    @Published public var activeFilter: FilmstripFilter = .all
+    @Published public var autoAdvanceOnFlag: Bool = true
+    @Published public var isFilmstripExpanded: Bool = true
+    @Published public private(set) var undoStack: [FlagUndoRecord] = []
+    @Published public private(set) var redoStack: [FlagUndoRecord] = []
+
+    // MARK: - Active Pair Decoded Images (Two-Stage Proxy + Lazy 1:1)
+    @Published public var currentRAWDecoded: DecodedPhotoImage?
+    @Published public var currentJPEGDecoded: DecodedPhotoImage?
+    @Published public var isLoadingRAW: Bool = false
+    @Published public var isLoadingJPEG: Bool = false
+    @Published public var isUpgradingRAWFullRes: Bool = false
+    @Published public var isUpgradingJPEGFullRes: Bool = false
+    @Published public var rawLoadError: String?
+    @Published public var jpegLoadError: String?
+
+    // MARK: - Phase 1: Lens Corrections, Build Previews, Metadata & Canvas Darkness
+    @Published public var lensCorrectionEnabled: Bool = true
+    @Published public var canvasBackgroundLuminance: Double = 30.0 / 255.0
+    @Published public var showMetadataInspector: Bool = false
+    @Published public var visibleMetadataFields: Set<MetadataField> = MetadataField.defaultVisibleFields
+    @Published public var currentMetadata: PhotoMetadata?
+    @Published public var isLoadingMetadata: Bool = false
+
+    @Published public var isBuildingPreviews: Bool = false
+    @Published public var previewBuildProgress: PreviewBuildProgress?
+
+    @Published public var burstThresholdSeconds: Double = 1.5
+    @Published public var importDayCutoffHour: Int = 4
+
+    // MARK: - Phase 2: Gallery View & Burst Grouping
+    @Published public var isGalleryMode: Bool = false
+    @Published public var burstGroups: [BurstGroup] = []
+    @Published public var burstGroupByPairID: [String: BurstGroup] = [:]
+    @Published public var collapsedBurstIDs: Set<String> = []
+    public var galleryColumnCount: Int = 4
+
+    // MARK: - Viewer Modes & Layout
+    @Published public var viewerMode: ViewerMode = .split
+    @Published public var splitOrientation: SplitOrientation = .horizontal
+    @Published public var splitRatio: CGFloat = 0.5
+    @Published public var wipeFraction: CGFloat = 0.5
+
+    // MARK: - Zoom & Pan
+    @Published public var rawTransform: ViewportTransform = .fit
+    @Published public var jpegTransform: ViewportTransform = .fit
+    @Published public var isMirrorZoomPanEnabled: Bool = true
+    public var activeFitScale: CGFloat = 0.4
+
+    // MARK: - Review & Batch Execution
+    @Published public var showReviewSheet: Bool = false
+    @Published public var activeExecutionPlan: ExecutionPlan?
+    @Published public var isExecutingBatch: Bool = false
+    @Published public var executionProgress: ExecutionProgress?
+    @Published public var executionResult: BatchExecutionResult?
+
+    // MARK: - Sheets & Popovers
+    @Published public var showFolderSetupSheet: Bool = false
+    @Published public var showSettingsSheet: Bool = false
+    @Published public var showImportSheet: Bool = false
+    @Published public var showBackgroundPopover: Bool = false
+    @Published public var showShortcutsPopover: Bool = false
+    @Published public var alertMessage: String?
+    @Published public var hudMessage: String?
+
+    // MARK: - Dependencies
+    public let bookmarkStore: BookmarkStore
+    public let scanner: FolderScanner
+    public let imagePipeline: ImageCachePipeline
+    public let metadataParser: MetadataParser
+    public let burstDetector: BurstDetector
+    public let statePersistence: CullStatePersistence
+    public let executionEngine: BatchExecutionEngine
+
+    private var rawProxyLoadTask: Task<Void, Never>?
+    private var jpegProxyLoadTask: Task<Void, Never>?
+    private var rawFullResTask: Task<Void, Never>?
+    private var jpegFullResTask: Task<Void, Never>?
+    private var metadataLoadTask: Task<Void, Never>?
+    private var burstScanTask: Task<Void, Never>?
+    private var previewBuildTask: Task<Void, Never>?
+    private var hudDismissTask: Task<Void, Never>?
+    private var metadataCache: [String: PhotoMetadata] = [:]
+    private var keyMonitor: Any?
+
+    public init(
+        bookmarkStore: BookmarkStore = BookmarkStore(),
+        scanner: FolderScanner = FolderScanner(),
+        imagePipeline: ImageCachePipeline = ImageCachePipeline(),
+        metadataParser: MetadataParser = MetadataParser(),
+        burstDetector: BurstDetector = BurstDetector(),
+        statePersistence: CullStatePersistence = CullStatePersistence(),
+        executionEngine: BatchExecutionEngine = BatchExecutionEngine()
+    ) {
+        self.bookmarkStore = bookmarkStore
+        self.scanner = scanner
+        self.imagePipeline = imagePipeline
+        self.metadataParser = metadataParser
+        self.burstDetector = burstDetector
+        self.statePersistence = statePersistence
+        self.executionEngine = executionEngine
+
+        self.isMirrorZoomPanEnabled = bookmarkStore.mirrorZoomPan
+        self.autoAdvanceOnFlag = bookmarkStore.autoAdvanceOnFlag
+        self.lensCorrectionEnabled = bookmarkStore.lensCorrectionEnabled
+        self.canvasBackgroundLuminance = bookmarkStore.canvasBackgroundLuminance
+        self.showMetadataInspector = bookmarkStore.showMetadataInspector
+        self.visibleMetadataFields = bookmarkStore.visibleMetadataFields
+        self.burstThresholdSeconds = bookmarkStore.burstThresholdSeconds
+        self.importDayCutoffHour = bookmarkStore.importDayCutoffHour
+        self.editingRoot = bookmarkStore.loadEditingRoot()
+        self.finalRoot = bookmarkStore.loadFinalRoot()
+
+        refreshCandidateShootFolders()
+
+        if let savedShoot = bookmarkStore.loadLastShootFolder(),
+           let root = self.editingRoot,
+           PathMirrorService.isInsideEditingRoot(savedShoot, editingRoot: root) {
+            openShootFolder(savedShoot, showErrorOnFailure: false)
+        }
+    }
+
+    // MARK: - Computed Properties
+
+    public var proxyMaxPixels: Int {
+        let backing = NSScreen.main?.backingScaleFactor ?? 2.0
+        return ImageCachePipeline.recommendedProxyMaxPixels(backingScale: backing)
+    }
+
+    public var canvasBackgroundColor: Color {
+        Color(white: canvasBackgroundLuminance)
+    }
+
+    public var nsCanvasBackgroundColor: NSColor {
+        let v = CGFloat(canvasBackgroundLuminance)
+        return NSColor(srgbRed: v, green: v, blue: v, alpha: 1.0)
+    }
+
+    public var rawLensCorrectionSupported: Bool? {
+        currentRAWDecoded?.isLensCorrectionSupported
+    }
+
+    public var relativeShootPath: String? {
+        guard let editingRoot, let currentShootFolder else { return nil }
+        return PathMirrorService.relativePath(from: editingRoot, to: currentShootFolder)
+    }
+
+    public var mirroredFinalDirectory: URL? {
+        guard let editingRoot, let finalRoot, let currentShootFolder else { return nil }
+        return try? PathMirrorService.mirroredFinalDirectory(
+            editingRoot: editingRoot,
+            finalRoot: finalRoot,
+            shootFolder: currentShootFolder
+        )
+    }
+
+    public var filteredPairs: [PhotoPair] {
+        if activeFilter == .all { return pairs }
+        return pairs.filter { pair in
+            activeFilter.matches(flag: decisions[pair.id])
+        }
+    }
+
+    public var currentPair: PhotoPair? {
+        guard let selectedPairID else { return nil }
+        return pairs.first(where: { $0.id == selectedPairID })
+    }
+
+    public var currentFilteredIndex: Int? {
+        guard let selectedPairID else { return nil }
+        return filteredPairs.firstIndex(where: { $0.id == selectedPairID })
+    }
+
+    public var currentAllIndex: Int? {
+        guard let selectedPairID else { return nil }
+        return pairs.firstIndex(where: { $0.id == selectedPairID })
+    }
+
+    public var currentFlag: CullFlag? {
+        guard let selectedPairID else { return nil }
+        return decisions[selectedPairID]
+    }
+
+    public var pendingActionCount: Int { decisions.count }
+    public var canUndo: Bool { !undoStack.isEmpty }
+    public var canRedo: Bool { !redoStack.isEmpty }
+
+    public var zoomDisplayLabel: String {
+        let activeTransform = viewerMode == .jpegOnly ? jpegTransform : rawTransform
+        if activeTransform.isFitToView { return "Fit" }
+        return "\(Int(round(activeTransform.scale * 100)))%"
+    }
+
+    public func flag(for pair: PhotoPair) -> CullFlag? {
+        decisions[pair.id]
+    }
+
+    public func count(for flag: CullFlag) -> Int {
+        decisions.values.reduce(into: 0) { count, value in
+            if value == flag { count += 1 }
+        }
+    }
+
+    public func count(for filter: FilmstripFilter) -> Int {
+        switch filter {
+        case .all:
+            return pairs.count
+        case .unreviewed:
+            return pairs.count - decisions.count
+        case .keepRAW:
+            return count(for: CullFlag.keepRAW)
+        case .keepJPEG:
+            return count(for: CullFlag.keepJPEG)
+        case .keepJPEGMisc:
+            return count(for: CullFlag.keepJPEGMisc)
+        case .keepRAWMisc:
+            return count(for: CullFlag.keepRAWMisc)
+        case .keepBoth:
+            return count(for: CullFlag.keepBoth)
+        case .discard:
+            return count(for: CullFlag.discard)
+        }
+    }
+
+    // MARK: - Phase 1 Controls (Lens Corrections, Canvas Background, Metadata, Build Previews, Settings)
+
+    public func toggleLensCorrection() {
+        lensCorrectionEnabled.toggle()
+        bookmarkStore.lensCorrectionEnabled = lensCorrectionEnabled
+        showHUD(lensCorrectionEnabled ? "RAW Lens Corrections: ON" : "RAW Lens Corrections: OFF")
+
+        // Immediately re-render current RAW with the updated cache key (never showing stale cached renders)
+        reloadActiveRAWForLensCorrectionChange()
+        updatePrefetchForActiveList()
+    }
+
+    public func setCanvasBackgroundLuminance(_ value: Double) {
+        let clamped = min(max(value, 0.0), 128.0 / 255.0)
+        canvasBackgroundLuminance = clamped
+        bookmarkStore.canvasBackgroundLuminance = clamped
+    }
+
+    public func toggleMetadataInspector() {
+        showMetadataInspector.toggle()
+        bookmarkStore.showMetadataInspector = showMetadataInspector
+        if showMetadataInspector && currentMetadata == nil {
+            loadMetadataForCurrentPair()
+        }
+    }
+
+    public func toggleMetadataField(_ field: MetadataField) {
+        if visibleMetadataFields.contains(field) {
+            visibleMetadataFields.remove(field)
+        } else {
+            visibleMetadataFields.insert(field)
+        }
+        bookmarkStore.visibleMetadataFields = visibleMetadataFields
+    }
+
+    public func applyMetadataFieldPreset(_ fields: Set<MetadataField>) {
+        visibleMetadataFields = fields
+        bookmarkStore.visibleMetadataFields = fields
+    }
+
+    public func setBurstThresholdSeconds(_ seconds: Double) {
+        burstThresholdSeconds = seconds
+        bookmarkStore.burstThresholdSeconds = seconds
+        recomputeBurstsFromMetadataCache()
+    }
+
+    // MARK: - Phase 2: Gallery View & Burst Stack Controls
+
+    public func toggleGalleryMode() {
+        isGalleryMode.toggle()
+        showHUD(isGalleryMode ? "Gallery View" : viewerMode.fullTitle)
+        if !isGalleryMode {
+            loadImagesForCurrentPair()
+        }
+    }
+
+    public func openPairInDetailedViewer(id: String) {
+        if selectedPairID != id {
+            selectPair(id: id)
+        }
+        isGalleryMode = false
+        loadImagesForCurrentPair()
+    }
+
+    public func burstGroup(for pairID: String) -> BurstGroup? {
+        burstGroupByPairID[pairID]
+    }
+
+    public func areInSameBurst(_ firstID: String?, _ secondID: String?) -> Bool {
+        guard let firstID, let secondID,
+              let g1 = burstGroupByPairID[firstID],
+              let g2 = burstGroupByPairID[secondID] else {
+            return false
+        }
+        return g1.id == g2.id
+    }
+
+    public func toggleBurstCollapsed(_ burstID: String) {
+        if collapsedBurstIDs.contains(burstID) {
+            collapsedBurstIDs.remove(burstID)
+        } else {
+            collapsedBurstIDs.insert(burstID)
+        }
+    }
+
+    public func collapseAllBursts() {
+        collapsedBurstIDs = Set(burstGroups.map(\.id))
+    }
+
+    public func expandAllBursts() {
+        collapsedBurstIDs.removeAll()
+    }
+
+    /// Items shown in Gallery View, honoring both `activeFilter` and collapsed burst stacks.
+    public var galleryDisplayItems: [GalleryDisplayItem] {
+        var result: [GalleryDisplayItem] = []
+        var emittedCollapsedBursts: Set<String> = []
+
+        for pair in filteredPairs {
+            if let burst = burstGroupByPairID[pair.id] {
+                if collapsedBurstIDs.contains(burst.id) {
+                    guard !emittedCollapsedBursts.contains(burst.id) else { continue }
+                    emittedCollapsedBursts.insert(burst.id)
+                    result.append(
+                        GalleryDisplayItem(
+                            pair: pair,
+                            burstGroup: burst,
+                            isCollapsedBurstStack: true,
+                            burstPositionIndex: burst.position(of: pair.id)
+                        )
+                    )
+                } else {
+                    result.append(
+                        GalleryDisplayItem(
+                            pair: pair,
+                            burstGroup: burst,
+                            isCollapsedBurstStack: false,
+                            burstPositionIndex: burst.position(of: pair.id)
+                        )
+                    )
+                }
+            } else {
+                result.append(
+                    GalleryDisplayItem(
+                        pair: pair,
+                        burstGroup: nil,
+                        isCollapsedBurstStack: false,
+                        burstPositionIndex: nil
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    private func startBurstScanForCurrentFolder() {
+        burstScanTask?.cancel()
+        burstGroups = []
+        burstGroupByPairID = [:]
+        collapsedBurstIDs = []
+
+        let pairsSnapshot = pairs
+        guard pairsSnapshot.count >= 2 else { return }
+        let parser = metadataParser
+        let threshold = burstThresholdSeconds
+
+        burstScanTask = Task.detached(priority: .utility) { [weak self] in
+            var scannedMeta: [String: PhotoMetadata] = [:]
+            scannedMeta.reserveCapacity(pairsSnapshot.count)
+
+            await withTaskGroup(of: (String, PhotoMetadata).self) { group in
+                let maxConcurrency = 6
+                var nextIdx = 0
+
+                func enqueue() {
+                    guard nextIdx < pairsSnapshot.count, !Task.isCancelled else { return }
+                    let p = pairsSnapshot[nextIdx]
+                    nextIdx += 1
+                    group.addTask {
+                        (p.id, parser.parsePair(p))
+                    }
+                }
+
+                for _ in 0..<min(maxConcurrency, pairsSnapshot.count) {
+                    enqueue()
+                }
+
+                while let (id, meta) = await group.next() {
+                    if Task.isCancelled {
+                        group.cancelAll()
+                        return
+                    }
+                    scannedMeta[id] = meta
+                    enqueue()
+                }
+            }
+
+            guard !Task.isCancelled else { return }
+            let detector = BurstDetector()
+            let detected = detector.detectBursts(
+                pairs: pairsSnapshot,
+                metadataByPairID: scannedMeta,
+                fallbackThresholdSeconds: threshold
+            )
+
+            await MainActor.run { [weak self] in
+                guard let self, self.pairs.map(\.id) == pairsSnapshot.map(\.id) else { return }
+                for (id, meta) in scannedMeta where self.metadataCache[id] == nil {
+                    self.metadataCache[id] = meta
+                }
+                if let currentID = self.selectedPairID, self.currentMetadata == nil {
+                    self.currentMetadata = self.metadataCache[currentID]
+                    self.isLoadingMetadata = false
+                }
+                self.applyDetectedBursts(detected)
+            }
+        }
+    }
+
+    private func recomputeBurstsFromMetadataCache() {
+        let detected = burstDetector.detectBursts(
+            pairs: pairs,
+            metadataByPairID: metadataCache,
+            fallbackThresholdSeconds: burstThresholdSeconds
+        )
+        applyDetectedBursts(detected)
+    }
+
+    public func applyDetectedBursts(_ groups: [BurstGroup]) {
+        burstGroups = groups
+        var lookup: [String: BurstGroup] = [:]
+        for group in groups {
+            for pid in group.pairIDs {
+                lookup[pid] = group
+            }
+        }
+        burstGroupByPairID = lookup
+        collapsedBurstIDs = collapsedBurstIDs.intersection(Set(groups.map(\.id)))
+    }
+
+    public func setImportDayCutoffHour(_ hour: Int) {
+        importDayCutoffHour = hour
+        bookmarkStore.importDayCutoffHour = hour
+    }
+
+    public func startBuildingPreviews() {
+        guard !isBuildingPreviews, !pairs.isEmpty else { return }
+        isBuildingPreviews = true
+        let pairsSnapshot = pairs
+        let lensFlag = lensCorrectionEnabled
+        let maxPx = proxyMaxPixels
+        let pipeline = imagePipeline
+
+        previewBuildProgress = PreviewBuildProgress(
+            completed: 0,
+            total: pairsSnapshot.reduce(0) { $0 + ($1.hasRAW ? 1 : 0) + ($1.hasJPEG ? 1 : 0) },
+            currentFileName: "Starting…"
+        )
+
+        previewBuildTask = Task { [weak self] in
+            await pipeline.buildDiskPreviews(
+                pairs: pairsSnapshot,
+                lensCorrectionEnabled: lensFlag,
+                proxyMaxPixels: maxPx
+            ) { [weak self] progress in
+                Task { @MainActor [weak self] in
+                    self?.previewBuildProgress = progress
+                }
+            }
+            guard let self else { return }
+            let cancelled = Task.isCancelled
+            self.isBuildingPreviews = false
+            self.previewBuildProgress = nil
+            self.previewBuildTask = nil
+            self.showHUD(cancelled ? "Preview build cancelled" : "Previews built for \(pairsSnapshot.count) shots")
+        }
+    }
+
+    public func cancelBuildingPreviews() {
+        previewBuildTask?.cancel()
+        previewBuildTask = nil
+        isBuildingPreviews = false
+        previewBuildProgress = nil
+    }
+
+    public func clearPreviewDiskCache() {
+        cancelBuildingPreviews()
+        imagePipeline.diskCache.clearCache()
+        imagePipeline.clearMemoryCaches()
+        showHUD("Preview cache cleared")
+        loadImagesForCurrentPair()
+    }
+
+    // MARK: - Folder Management
+
+    public func setEditingRoot(_ url: URL) {
+        let canonical = PathMirrorService.canonicalDirectoryURL(url)
+        editingRoot = canonical
+        bookmarkStore.saveEditingRoot(canonical)
+        refreshCandidateShootFolders()
+
+        if let currentShootFolder,
+           !PathMirrorService.isInsideEditingRoot(currentShootFolder, editingRoot: canonical) {
+            closeCurrentShootFolder()
+        }
+    }
+
+    public func setFinalRoot(_ url: URL) {
+        let canonical = PathMirrorService.canonicalDirectoryURL(url)
+        finalRoot = canonical
+        bookmarkStore.saveFinalRoot(canonical)
+    }
+
+    public func refreshCandidateShootFolders() {
+        guard let editingRoot else {
+            candidateShootFolders = []
+            return
+        }
+        candidateShootFolders = scanner.listCandidateShootFolders(inside: editingRoot)
+    }
+
+    public func promptAndOpenShootFolder() {
+        guard let editingRoot else {
+            showFolderSetupSheet = true
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "Select Shoot Folder Inside Editing Root"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = currentShootFolder ?? editingRoot
+        if panel.runModal() == .OK, let url = panel.url {
+            openShootFolder(url)
+        }
+    }
+
+    public func openShootFolder(_ folderURL: URL, showErrorOnFailure: Bool = true) {
+        let canonical = PathMirrorService.canonicalDirectoryURL(folderURL)
+
+        if let editingRoot {
+            guard PathMirrorService.isInsideEditingRoot(canonical, editingRoot: editingRoot) else {
+                if showErrorOnFailure {
+                    alertMessage = PathMirrorError.shootFolderOutsideEditingRoot(
+                        shoot: canonical,
+                        editingRoot: editingRoot
+                    ).localizedDescription
+                }
+                return
+            }
+        }
+
+        do {
+            cancelBuildingPreviews()
+            let scanned = try scanner.scan(shootFolder: canonical)
+            let restoredDecisions = statePersistence.load(from: canonical, validPairs: scanned)
+
+            imagePipeline.clearMemoryCaches()
+            metadataCache.removeAll()
+            currentShootFolder = canonical
+            bookmarkStore.saveLastShootFolder(canonical)
+            pairs = scanned
+            decisions = restoredDecisions
+            activeFilter = .all
+            undoStack.removeAll()
+            redoStack.removeAll()
+            selectedPairID = scanned.first?.id
+            resetZoomToFit()
+            loadImagesForCurrentPair()
+            loadMetadataForCurrentPair()
+            startBurstScanForCurrentFolder()
+            refreshCandidateShootFolders()
+
+            if !restoredDecisions.isEmpty {
+                showHUD("Restored \(restoredDecisions.count) staged flag\(restoredDecisions.count == 1 ? "" : "s")")
+            }
+        } catch {
+            if showErrorOnFailure {
+                alertMessage = "Failed to scan folder \"\(canonical.lastPathComponent)\": \(error.localizedDescription)"
+            }
+        }
+    }
+
+    public func rescanCurrentFolder() {
+        guard let currentShootFolder else { return }
+        let previousID = selectedPairID
+        let previousIndex = currentAllIndex ?? 0
+        do {
+            cancelBuildingPreviews()
+            let scanned = try scanner.scan(shootFolder: currentShootFolder)
+            let restoredDecisions = statePersistence.load(from: currentShootFolder, validPairs: scanned)
+
+            imagePipeline.clearMemoryCaches()
+            metadataCache.removeAll()
+            pairs = scanned
+            decisions = restoredDecisions
+            undoStack.removeAll()
+            redoStack.removeAll()
+
+            let visible = filteredPairs
+            if let previousID, visible.contains(where: { $0.id == previousID }) {
+                selectedPairID = previousID
+            } else if !visible.isEmpty {
+                selectedPairID = visible[min(previousIndex, visible.count - 1)].id
+            } else if !scanned.isEmpty {
+                activeFilter = .all
+                selectedPairID = scanned[min(previousIndex, scanned.count - 1)].id
+            } else {
+                selectedPairID = nil
+            }
+            resetZoomToFit()
+            loadImagesForCurrentPair()
+            loadMetadataForCurrentPair()
+            startBurstScanForCurrentFolder()
+        } catch {
+            alertMessage = "Failed to refresh folder: \(error.localizedDescription)"
+        }
+    }
+
+    private func closeCurrentShootFolder() {
+        cancelBuildingPreviews()
+        burstScanTask?.cancel()
+        cancelAllImageLoadTasks()
+        metadataLoadTask?.cancel()
+        imagePipeline.clearMemoryCaches()
+        metadataCache.removeAll()
+        burstGroups = []
+        burstGroupByPairID = [:]
+        collapsedBurstIDs = []
+        currentShootFolder = nil
+        pairs = []
+        decisions = [:]
+        undoStack.removeAll()
+        redoStack.removeAll()
+        activeFilter = .all
+        selectedPairID = nil
+        currentRAWDecoded = nil
+        currentJPEGDecoded = nil
+        currentMetadata = nil
+        isLoadingRAW = false
+        isLoadingJPEG = false
+        isUpgradingRAWFullRes = false
+        isUpgradingJPEGFullRes = false
+        rawLoadError = nil
+        jpegLoadError = nil
+    }
+
+    // MARK: - Staged Flagging, Filtering & Undo
+
+    public func setFilter(_ filter: FilmstripFilter) {
+        activeFilter = filter
+        let visible = filteredPairs
+        if let selectedPairID, visible.contains(where: { $0.id == selectedPairID }) {
+            updatePrefetchForActiveList()
+            return
+        }
+        selectedPairID = visible.first?.id
+        resetZoomToFit()
+        loadImagesForCurrentPair()
+        loadMetadataForCurrentPair()
+    }
+
+    public func toggleAutoAdvance() {
+        autoAdvanceOnFlag.toggle()
+        bookmarkStore.autoAdvanceOnFlag = autoAdvanceOnFlag
+        showHUD(autoAdvanceOnFlag ? "Auto-Advance: ON" : "Auto-Advance: OFF")
+    }
+
+    public func toggleFilmstrip() {
+        isFilmstripExpanded.toggle()
+    }
+
+    public func stageFlag(_ flag: CullFlag) {
+        guard let pair = currentPair else { return }
+
+        if let reason = flag.incompatibilityReason(for: pair) {
+            showHUD(reason)
+            return
+        }
+
+        let visibleBefore = filteredPairs
+        let indexBefore = visibleBefore.firstIndex(where: { $0.id == pair.id })
+
+        let previousFlag = decisions[pair.id]
+        if previousFlag != flag {
+            decisions[pair.id] = flag
+            undoStack.append(FlagUndoRecord(pairID: pair.id, previousFlag: previousFlag, newFlag: flag))
+            redoStack.removeAll()
+            persistDecisions()
+        }
+
+        showHUD("\(pair.baseName) → \(flag.title)")
+
+        if autoAdvanceOnFlag {
+            advanceAfterFlagging(
+                flaggedID: pair.id,
+                visibleBefore: visibleBefore,
+                indexBefore: indexBefore
+            )
+        } else {
+            updatePrefetchForActiveList()
+        }
+    }
+
+    public func clearCurrentFlag() {
+        guard let pair = currentPair else { return }
+        let previousFlag = decisions[pair.id]
+        guard previousFlag != nil else {
+            showHUD("\(pair.baseName) is already Unreviewed")
+            return
+        }
+
+        decisions.removeValue(forKey: pair.id)
+        undoStack.append(FlagUndoRecord(pairID: pair.id, previousFlag: previousFlag, newFlag: nil))
+        redoStack.removeAll()
+        persistDecisions()
+        showHUD("\(pair.baseName) → Unreviewed")
+        updatePrefetchForActiveList()
+    }
+
+    public func undoLastFlag() {
+        guard let record = undoStack.popLast() else { return }
+
+        if let previous = record.previousFlag {
+            decisions[record.pairID] = previous
+        } else {
+            decisions.removeValue(forKey: record.pairID)
+        }
+        redoStack.append(record)
+        persistDecisions()
+
+        if pairs.contains(where: { $0.id == record.pairID }) {
+            if !filteredPairs.contains(where: { $0.id == record.pairID }) {
+                activeFilter = .all
+            }
+            selectPair(id: record.pairID)
+        }
+
+        let name = pairs.first(where: { $0.id == record.pairID })?.baseName ?? record.pairID
+        let label = record.previousFlag?.title ?? "Unreviewed"
+        showHUD("Undo: \(name) → \(label)")
+    }
+
+    public func redoLastFlag() {
+        guard let record = redoStack.popLast() else { return }
+
+        if let next = record.newFlag {
+            decisions[record.pairID] = next
+        } else {
+            decisions.removeValue(forKey: record.pairID)
+        }
+        undoStack.append(record)
+        persistDecisions()
+
+        if pairs.contains(where: { $0.id == record.pairID }) {
+            if !filteredPairs.contains(where: { $0.id == record.pairID }) {
+                activeFilter = .all
+            }
+            selectPair(id: record.pairID)
+        }
+
+        let name = pairs.first(where: { $0.id == record.pairID })?.baseName ?? record.pairID
+        let label = record.newFlag?.title ?? "Unreviewed"
+        showHUD("Redo: \(name) → \(label)")
+    }
+
+    private func advanceAfterFlagging(
+        flaggedID: String,
+        visibleBefore: [PhotoPair],
+        indexBefore: Int?
+    ) {
+        let visibleAfter = filteredPairs
+        guard !visibleAfter.isEmpty else { return }
+
+        if let currentAfterIdx = visibleAfter.firstIndex(where: { $0.id == flaggedID }) {
+            let nextIdx = currentAfterIdx + 1
+            if visibleAfter.indices.contains(nextIdx) {
+                selectPair(id: visibleAfter[nextIdx].id)
+            }
+        } else if let indexBefore {
+            let targetIdx = min(indexBefore, visibleAfter.count - 1)
+            selectPair(id: visibleAfter[targetIdx].id)
+        } else {
+            selectPair(id: visibleAfter[0].id)
+        }
+    }
+
+    private func persistDecisions() {
+        guard let currentShootFolder else { return }
+        do {
+            try statePersistence.save(decisions: decisions, in: currentShootFolder)
+        } catch {
+            alertMessage = "Could not save .cull_state.json: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Review & Safe Batch Execution
+
+    public func openReviewAndExecute() {
+        guard let currentShootFolder else { return }
+        let plan = executionEngine.buildPlan(
+            shootFolder: currentShootFolder,
+            editingRoot: editingRoot,
+            finalRoot: finalRoot,
+            pairs: pairs,
+            decisions: decisions
+        )
+        activeExecutionPlan = plan
+        executionProgress = nil
+        executionResult = nil
+        isExecutingBatch = false
+        showReviewSheet = true
+    }
+
+    public func runBatchExecution(conflictStrategy: ConflictResolutionStrategy) {
+        guard let plan = activeExecutionPlan, !isExecutingBatch else { return }
+        isExecutingBatch = true
+        executionProgress = ExecutionProgress(
+            completed: 0,
+            total: plan.operations.count,
+            currentFileName: "Starting…"
+        )
+        executionResult = nil
+
+        let currentDecisions = decisions
+        let engine = executionEngine
+        let lensFlag = lensCorrectionEnabled
+
+        Task { [weak self] in
+            guard let self else { return }
+            let result = await engine.execute(
+                plan: plan,
+                decisions: currentDecisions,
+                conflictStrategy: conflictStrategy,
+                lensCorrectionEnabled: lensFlag
+            ) { [weak self] progress in
+                Task { @MainActor [weak self] in
+                    self?.executionProgress = progress
+                }
+            }
+
+            self.isExecutingBatch = false
+            self.executionResult = result
+            self.rescanCurrentFolder()
+        }
+    }
+
+    // MARK: - Navigation (with Burst-Aware Zoom Persistence)
+
+    public func selectPair(id: String) {
+        guard selectedPairID != id else { return }
+        let previousID = selectedPairID
+        let stayInSameBurst = areInSameBurst(previousID, id)
+
+        // Immediately cancel any in-flight Stage 2 1:1 full-resolution decodes when moving away
+        cancelInFlightFullResolutionLoads()
+        selectedPairID = id
+
+        // Burst-Aware Zoom Persistence: preserve exact zoom & normalized pan focal point within the same burst;
+        // reset cleanly to Fit-to-View when stepping outside that burst.
+        if !stayInSameBurst {
+            resetZoomToFit()
+        }
+
+        if !isGalleryMode {
+            loadImagesForCurrentPair()
+        }
+        loadMetadataForCurrentPair()
+    }
+
+    public func selectPreviousPair() {
+        if isGalleryMode {
+            navigateGallery(delta: -1)
+            return
+        }
+        let visible = filteredPairs
+        guard !visible.isEmpty else { return }
+        guard let idx = currentFilteredIndex else {
+            selectPair(id: visible[0].id)
+            return
+        }
+        guard idx > 0 else { return }
+        selectPair(id: visible[idx - 1].id)
+    }
+
+    public func selectNextPair() {
+        if isGalleryMode {
+            navigateGallery(delta: 1)
+            return
+        }
+        let visible = filteredPairs
+        guard !visible.isEmpty else { return }
+        guard let idx = currentFilteredIndex else {
+            selectPair(id: visible[0].id)
+            return
+        }
+        guard idx + 1 < visible.count else { return }
+        selectPair(id: visible[idx + 1].id)
+    }
+
+    public func navigateGallery(delta: Int) {
+        let items = galleryDisplayItems
+        guard !items.isEmpty else { return }
+        guard let currentID = selectedPairID,
+              let idx = items.firstIndex(where: { $0.id == currentID }) else {
+            selectPair(id: items[0].pair.id)
+            return
+        }
+        let target = min(max(idx + delta, 0), items.count - 1)
+        selectPair(id: items[target].pair.id)
+    }
+
+    // MARK: - Two-Stage Progressive Decoding & Metadata Loading
+
+    private func cancelAllImageLoadTasks() {
+        rawProxyLoadTask?.cancel()
+        jpegProxyLoadTask?.cancel()
+        cancelInFlightFullResolutionLoads()
+    }
+
+    private func cancelInFlightFullResolutionLoads() {
+        rawFullResTask?.cancel()
+        jpegFullResTask?.cancel()
+        rawFullResTask = nil
+        jpegFullResTask = nil
+        isUpgradingRAWFullRes = false
+        isUpgradingJPEGFullRes = false
+        imagePipeline.cancelInFlightFullResolutionDecodes()
+    }
+
+    private func updatePrefetchForActiveList() {
+        let visible = filteredPairs
+        let maxPx = proxyMaxPixels
+        let lens = lensCorrectionEnabled
+        if let idx = currentFilteredIndex, visible.indices.contains(idx) {
+            imagePipeline.updatePrefetchWindow(
+                pairs: visible,
+                currentIndex: idx,
+                lensCorrectionEnabled: lens,
+                proxyMaxPixels: maxPx
+            )
+        } else if let allIdx = currentAllIndex, pairs.indices.contains(allIdx) {
+            imagePipeline.updatePrefetchWindow(
+                pairs: pairs,
+                currentIndex: allIdx,
+                lensCorrectionEnabled: lens,
+                proxyMaxPixels: maxPx
+            )
+        }
+    }
+
+    public func loadImagesForCurrentPair() {
+        cancelAllImageLoadTasks()
+        rawLoadError = nil
+        jpegLoadError = nil
+
+        guard let pair = currentPair else {
+            currentRAWDecoded = nil
+            currentJPEGDecoded = nil
+            isLoadingRAW = false
+            isLoadingJPEG = false
+            return
+        }
+
+        updatePrefetchForActiveList()
+        loadStage1RAW(for: pair)
+        loadStage1JPEG(for: pair)
+    }
+
+    private func reloadActiveRAWForLensCorrectionChange() {
+        rawProxyLoadTask?.cancel()
+        rawFullResTask?.cancel()
+        rawFullResTask = nil
+        isUpgradingRAWFullRes = false
+        rawLoadError = nil
+        guard let pair = currentPair else { return }
+        loadStage1RAW(for: pair)
+    }
+
+    private func loadStage1RAW(for pair: PhotoPair) {
+        guard let rawURL = pair.rawURL else {
+            currentRAWDecoded = nil
+            isLoadingRAW = false
+            return
+        }
+
+        let lens = lensCorrectionEnabled
+        let maxPx = proxyMaxPixels
+
+        if let cached = imagePipeline.cachedBestImage(
+            for: rawURL,
+            role: .raw,
+            lensCorrectionEnabled: lens,
+            proxyMaxPixels: maxPx
+        ) {
+            currentRAWDecoded = cached
+            isLoadingRAW = false
+            triggerLazyFullResUpgradeIfNeeded()
+            return
+        }
+
+        currentRAWDecoded = nil
+        isLoadingRAW = true
+        let expectedID = pair.id
+        rawProxyLoadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let decoded = try await self.imagePipeline.loadProxyImage(
+                    for: rawURL,
+                    role: .raw,
+                    lensCorrectionEnabled: lens,
+                    maxPixelSize: maxPx,
+                    priority: .userInitiated
+                )
+                guard !Task.isCancelled,
+                      self.selectedPairID == expectedID,
+                      self.lensCorrectionEnabled == lens else { return }
+                self.currentRAWDecoded = decoded
+                self.isLoadingRAW = false
+                self.triggerLazyFullResUpgradeIfNeeded()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, self.selectedPairID == expectedID else { return }
+                self.rawLoadError = error.localizedDescription
+                self.isLoadingRAW = false
+            }
+        }
+    }
+
+    private func loadStage1JPEG(for pair: PhotoPair) {
+        guard let jpegURL = pair.jpegURL else {
+            currentJPEGDecoded = nil
+            isLoadingJPEG = false
+            return
+        }
+
+        let maxPx = proxyMaxPixels
+        if let cached = imagePipeline.cachedBestImage(
+            for: jpegURL,
+            role: .jpeg,
+            lensCorrectionEnabled: false,
+            proxyMaxPixels: maxPx
+        ) {
+            currentJPEGDecoded = cached
+            isLoadingJPEG = false
+            triggerLazyFullResUpgradeIfNeeded()
+            return
+        }
+
+        currentJPEGDecoded = nil
+        isLoadingJPEG = true
+        let expectedID = pair.id
+        jpegProxyLoadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let decoded = try await self.imagePipeline.loadProxyImage(
+                    for: jpegURL,
+                    role: .jpeg,
+                    lensCorrectionEnabled: false,
+                    maxPixelSize: maxPx,
+                    priority: .userInitiated
+                )
+                guard !Task.isCancelled, self.selectedPairID == expectedID else { return }
+                self.currentJPEGDecoded = decoded
+                self.isLoadingJPEG = false
+                self.triggerLazyFullResUpgradeIfNeeded()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, self.selectedPairID == expectedID else { return }
+                self.jpegLoadError = error.localizedDescription
+                self.isLoadingJPEG = false
+            }
+        }
+    }
+
+    /// Stage 2: Lazily decodes full 1:1 resolution ONLY when the user zooms past the Stage 1 proxy resolution.
+    private func triggerLazyFullResUpgradeIfNeeded() {
+        guard let pair = currentPair else { return }
+
+        // Check RAW pane
+        if let rawURL = pair.rawURL,
+           let rawDecoded = currentRAWDecoded,
+           !rawDecoded.coversFullResolution,
+           viewerMode != .jpegOnly,
+           needsFullResolution(decoded: rawDecoded, transform: rawTransform) {
+            let lens = lensCorrectionEnabled
+            if let cachedFull = imagePipeline.cachedFullImage(for: rawURL, role: .raw, lensCorrectionEnabled: lens) {
+                currentRAWDecoded = cachedFull
+                isUpgradingRAWFullRes = false
+            } else if rawFullResTask == nil {
+                isUpgradingRAWFullRes = true
+                let expectedID = pair.id
+                rawFullResTask = Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let full = try await self.imagePipeline.loadFullResolutionImage(
+                            for: rawURL,
+                            role: .raw,
+                            lensCorrectionEnabled: lens,
+                            priority: .userInitiated
+                        )
+                        guard !Task.isCancelled,
+                              self.selectedPairID == expectedID,
+                              self.lensCorrectionEnabled == lens else { return }
+                        self.currentRAWDecoded = full
+                        self.isUpgradingRAWFullRes = false
+                        self.rawFullResTask = nil
+                    } catch {
+                        if !Task.isCancelled, self.selectedPairID == expectedID {
+                            self.isUpgradingRAWFullRes = false
+                            self.rawFullResTask = nil
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check JPEG pane
+        let effectiveJPEGTransform = isMirrorZoomPanEnabled ? rawTransform : jpegTransform
+        if let jpegURL = pair.jpegURL,
+           let jpegDecoded = currentJPEGDecoded,
+           !jpegDecoded.coversFullResolution,
+           viewerMode != .rawOnly,
+           needsFullResolution(decoded: jpegDecoded, transform: effectiveJPEGTransform) {
+            if let cachedFull = imagePipeline.cachedFullImage(for: jpegURL, role: .jpeg, lensCorrectionEnabled: false) {
+                currentJPEGDecoded = cachedFull
+                isUpgradingJPEGFullRes = false
+            } else if jpegFullResTask == nil {
+                isUpgradingJPEGFullRes = true
+                let expectedID = pair.id
+                jpegFullResTask = Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let full = try await self.imagePipeline.loadFullResolutionImage(
+                            for: jpegURL,
+                            role: .jpeg,
+                            lensCorrectionEnabled: false,
+                            priority: .userInitiated
+                        )
+                        guard !Task.isCancelled, self.selectedPairID == expectedID else { return }
+                        self.currentJPEGDecoded = full
+                        self.isUpgradingJPEGFullRes = false
+                        self.jpegFullResTask = nil
+                    } catch {
+                        if !Task.isCancelled, self.selectedPairID == expectedID {
+                            self.isUpgradingJPEGFullRes = false
+                            self.jpegFullResTask = nil
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func needsFullResolution(decoded: DecodedPhotoImage, transform: ViewportTransform) -> Bool {
+        guard !transform.isFitToView else { return false }
+        let renderedPixelWidth = decoded.nativePixelSize.width * transform.scale
+        return renderedPixelWidth > CGFloat(decoded.image.width) * 1.05
+    }
+
+    public func loadMetadataForCurrentPair() {
+        metadataLoadTask?.cancel()
+        guard let pair = currentPair else {
+            currentMetadata = nil
+            isLoadingMetadata = false
+            return
+        }
+        if let cached = metadataCache[pair.id] {
+            currentMetadata = cached
+            isLoadingMetadata = false
+            return
+        }
+
+        currentMetadata = nil
+        isLoadingMetadata = true
+        let expectedID = pair.id
+        let parser = metadataParser
+        metadataLoadTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let parsed = parser.parsePair(pair)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.metadataCache[expectedID] = parsed
+                if self.selectedPairID == expectedID {
+                    self.currentMetadata = parsed
+                    self.isLoadingMetadata = false
+                }
+            }
+        }
+    }
+
+    // MARK: - Viewer Controls & Mirrored Zoom/Pan
+
+    public func setViewerMode(_ mode: ViewerMode) {
+        let exitedGallery = isGalleryMode
+        isGalleryMode = false
+        viewerMode = mode
+        showHUD(mode.fullTitle)
+        if exitedGallery {
+            loadImagesForCurrentPair()
+        } else {
+            triggerLazyFullResUpgradeIfNeeded()
+        }
+    }
+
+    public func cycleViewerMode() {
+        setViewerMode(viewerMode.nextMode())
+    }
+
+    public func toggleSplitOrientation() {
+        splitOrientation = splitOrientation.toggled()
+        showHUD(splitOrientation.title)
+    }
+
+    public func toggleMirrorZoomPan() {
+        isMirrorZoomPanEnabled.toggle()
+        bookmarkStore.mirrorZoomPan = isMirrorZoomPanEnabled
+        if isMirrorZoomPanEnabled {
+            jpegTransform = rawTransform
+        }
+        showHUD(isMirrorZoomPanEnabled ? "Sync Zoom & Pan: ON" : "Sync Zoom & Pan: OFF")
+        triggerLazyFullResUpgradeIfNeeded()
+    }
+
+    public func updateRAWTransform(_ transform: ViewportTransform) {
+        rawTransform = transform
+        if isMirrorZoomPanEnabled {
+            jpegTransform = transform
+        }
+        triggerLazyFullResUpgradeIfNeeded()
+    }
+
+    public func updateJPEGTransform(_ transform: ViewportTransform) {
+        jpegTransform = transform
+        if isMirrorZoomPanEnabled {
+            rawTransform = transform
+        }
+        triggerLazyFullResUpgradeIfNeeded()
+    }
+
+    public func resetZoomToFit() {
+        rawTransform = .fit
+        jpegTransform = .fit
+    }
+
+    public func toggleFitAndOneToOne() {
+        let reference = viewerMode == .jpegOnly ? jpegTransform : rawTransform
+        let target: ViewportTransform = reference.isFitToView ? .oneToOne : .fit
+        applyTransformToActivePanes(target)
+        showHUD(target.isFitToView ? "Zoom: Fit" : "Zoom: 100% (1:1)")
+    }
+
+    public func zoomIn() {
+        let reference = viewerMode == .jpegOnly ? jpegTransform : rawTransform
+        let currentScale = reference.effectiveScale(forFitScale: activeFitScale)
+        let nextScale = min(currentScale * 1.25, ViewportTransform.maxScale)
+        let target = ViewportTransform(
+            isFitToView: false,
+            scale: nextScale,
+            focalPoint: reference.focalPoint
+        )
+        applyTransformToActivePanes(target)
+    }
+
+    public func zoomOut() {
+        let reference = viewerMode == .jpegOnly ? jpegTransform : rawTransform
+        guard !reference.isFitToView else { return }
+        let nextScale = reference.scale / 1.25
+        if nextScale <= activeFitScale * 1.02 {
+            applyTransformToActivePanes(.fit)
+        } else {
+            let target = ViewportTransform(
+                isFitToView: false,
+                scale: nextScale,
+                focalPoint: reference.focalPoint
+            )
+            applyTransformToActivePanes(target)
+        }
+    }
+
+    private func applyTransformToActivePanes(_ transform: ViewportTransform) {
+        switch viewerMode {
+        case .rawOnly, .wipe:
+            rawTransform = transform
+            if isMirrorZoomPanEnabled { jpegTransform = transform }
+        case .jpegOnly:
+            jpegTransform = transform
+            if isMirrorZoomPanEnabled { rawTransform = transform }
+        case .split:
+            rawTransform = transform
+            jpegTransform = transform
+        }
+        triggerLazyFullResUpgradeIfNeeded()
+    }
+
+    public func showHUD(_ message: String) {
+        hudDismissTask?.cancel()
+        hudMessage = message
+        hudDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.hudMessage = nil
+        }
+    }
+
+    // MARK: - Reliable Window-Level Keyboard Shortcut Monitor
+
+    public func installKeyboardMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let keyCode = event.keyCode
+            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let characters = event.charactersIgnoringModifiers
+            let handled = MainActor.assumeIsolated {
+                self?.handleKeyDown(
+                    keyCode: keyCode,
+                    modifiers: modifiers,
+                    characters: characters
+                ) ?? false
+            }
+            return handled ? nil : event
+        }
+    }
+
+    public func removeKeyboardMonitor() {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+    }
+
+    public func handleKeyDown(
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags,
+        characters: String?
+    ) -> Bool {
+        if showFolderSetupSheet || showReviewSheet || showSettingsSheet || showImportSheet { return false }
+        if NSApp.keyWindow?.attachedSheet != nil { return false }
+        if let responder = NSApp.keyWindow?.firstResponder,
+           responder is NSTextView || responder is NSTextField {
+            return false
+        }
+
+        if modifiers.contains(.command) && !modifiers.contains(.control) && !modifiers.contains(.option) {
+            if characters?.lowercased() == "z" {
+                if modifiers.contains(.shift) {
+                    redoLastFlag()
+                } else {
+                    undoLastFlag()
+                }
+                return true
+            }
+            return false
+        }
+
+        guard !modifiers.contains(.control), !modifiers.contains(.option) else {
+            return false
+        }
+
+        switch keyCode {
+        case 123: // Left Arrow
+            selectPreviousPair()
+            return true
+        case 124: // Right Arrow
+            selectNextPair()
+            return true
+        case 126: // Up Arrow (Gallery row navigation)
+            if isGalleryMode {
+                navigateGallery(delta: -max(1, galleryColumnCount))
+                return true
+            }
+        case 125: // Down Arrow (Gallery row navigation)
+            if isGalleryMode {
+                navigateGallery(delta: max(1, galleryColumnCount))
+                return true
+            }
+        case 36, 76: // Return / Enter -> Open selected item in detailed viewer from Gallery
+            if isGalleryMode, let id = selectedPairID {
+                openPairInDetailedViewer(id: id)
+                return true
+            }
+        case 51, 117: // Backspace / Forward Delete
+            clearCurrentFlag()
+            return true
+        default:
+            break
+        }
+
+        guard let chars = characters?.lowercased(), !chars.isEmpty else {
+            return false
+        }
+
+        switch chars {
+        case "1":
+            stageFlag(.keepRAW)
+            return true
+        case "2":
+            stageFlag(.keepJPEG)
+            return true
+        case "3":
+            stageFlag(.keepBoth)
+            return true
+        case "4":
+            stageFlag(.discard)
+            return true
+        case "5":
+            stageFlag(.keepJPEGMisc)
+            return true
+        case "6":
+            stageFlag(.keepRAWMisc)
+            return true
+        case "0":
+            clearCurrentFlag()
+            return true
+        case "g":
+            toggleGalleryMode()
+            return true
+        case "q":
+            isGalleryMode = false
+            setViewerMode(.rawOnly)
+            return true
+        case "w":
+            isGalleryMode = false
+            setViewerMode(.jpegOnly)
+            return true
+        case "e":
+            isGalleryMode = false
+            setViewerMode(.split)
+            return true
+        case "r":
+            isGalleryMode = false
+            setViewerMode(.wipe)
+            return true
+        case "v":
+            cycleViewerMode()
+            return true
+        case "t":
+            toggleSplitOrientation()
+            return true
+        case "m":
+            toggleMirrorZoomPan()
+            return true
+        case "l":
+            toggleLensCorrection()
+            return true
+        case "i":
+            toggleMetadataInspector()
+            return true
+        case "z":
+            toggleFitAndOneToOne()
+            return true
+        case "+", "=":
+            zoomIn()
+            return true
+        case "-", "_":
+            zoomOut()
+            return true
+        case "f":
+            toggleFilmstrip()
+            return true
+        case "?":
+            showShortcutsPopover.toggle()
+            return true
+        default:
+            return false
+        }
+    }
+}

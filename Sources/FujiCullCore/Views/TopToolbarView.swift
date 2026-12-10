@@ -1,0 +1,470 @@
+import SwiftUI
+
+public struct TopToolbarView: View {
+    @ObservedObject public var viewModel: CullingViewModel
+
+    public init(viewModel: CullingViewModel) {
+        self.viewModel = viewModel
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                // Left: Folder controls, SD Card Import & active shoot breadcrumb
+                HStack(spacing: 6) {
+                    toolbarButton(
+                        title: "Folders",
+                        systemImage: "folder.badge.gearshape",
+                        isActive: false
+                    ) {
+                        viewModel.showFolderSetupSheet = true
+                    }
+                    .help("Configure Editing & Final Roots and open shoot folder (⇧⌘F)")
+
+                    toolbarButton(
+                        title: "Import",
+                        systemImage: "sdcard",
+                        isActive: false
+                    ) {
+                        viewModel.showImportSheet = true
+                    }
+                    .help("Import photos from SD Card or Folder into EDITING/ (⌘I)")
+
+                    if let relPath = viewModel.relativeShootPath {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(relPath.isEmpty ? (viewModel.currentShootFolder?.lastPathComponent ?? "") : relPath)
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(CullTheme.primaryText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+
+                            if let pair = viewModel.currentPair {
+                                let positionText: String = {
+                                    if let fIdx = viewModel.currentFilteredIndex {
+                                        return "\(fIdx + 1)/\(viewModel.filteredPairs.count)"
+                                    } else if let allIdx = viewModel.currentAllIndex {
+                                        return "\(allIdx + 1)/\(viewModel.pairs.count)"
+                                    }
+                                    return "\(viewModel.pairs.count)"
+                                }()
+
+                                HStack(spacing: 4) {
+                                    Text("\(pair.baseName) · \(positionText) (\(pair.pairType.badgeLabel))")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(CullTheme.secondaryText)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+
+                                    if let flag = viewModel.currentFlag {
+                                        Text(flag.shortLabel)
+                                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                                            .foregroundStyle(Color.white)
+                                            .lineLimit(1)
+                                            .fixedSize()
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 1)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                                    .fill(flag.badgeColor.opacity(0.9))
+                                            )
+                                    }
+                                }
+                            }
+                        }
+                        .frame(minWidth: 72, maxWidth: 170, alignment: .leading)
+                        .layoutPriority(-1)
+                    } else {
+                        Text("No shoot folder")
+                            .font(.system(size: 11))
+                            .foregroundStyle(CullTheme.mutedText)
+                            .lineLimit(1)
+                            .layoutPriority(-1)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                // Center: Gallery toggle (G) + Viewer Mode Segmented Control + Orientation + Mirror + Lens + BG + Zoom
+                HStack(spacing: 5) {
+                    toolbarButton(
+                        title: "Gallery",
+                        systemImage: "square.grid.2x2",
+                        isActive: viewModel.isGalleryMode
+                    ) {
+                        viewModel.toggleGalleryMode()
+                    }
+                    .help("Toggle Full-Window Gallery View (G)")
+
+                    // Uniform single-line segmented mode switcher (fixed height matching adjacent toolbar controls)
+                    HStack(spacing: 2) {
+                        ForEach(ViewerMode.allCases) { mode in
+                            let modeActive = !viewModel.isGalleryMode && viewModel.viewerMode == mode
+                            Button {
+                                if viewModel.isGalleryMode {
+                                    viewModel.isGalleryMode = false
+                                    viewModel.loadImagesForCurrentPair()
+                                }
+                                viewModel.setViewerMode(mode)
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: mode.symbolName)
+                                        .font(.system(size: 10))
+                                    Text(mode.title)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .lineLimit(1)
+                                }
+                                .fixedSize(horizontal: true, vertical: true)
+                                .foregroundStyle(modeActive ? CullTheme.primaryText : CullTheme.secondaryText)
+                                .padding(.horizontal, 7)
+                                .frame(height: 22)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(modeActive ? CullTheme.controlActive : Color.clear)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .help("\(mode.fullTitle) (\(mode.shortcutKey))")
+                        }
+                    }
+                    .padding(2)
+                    .frame(height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(CullTheme.canvasBackground)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                            )
+                    )
+                    .fixedSize(horizontal: true, vertical: true)
+                    .layoutPriority(2)
+
+                    iconButton(viewModel.splitOrientation.symbolName) {
+                        viewModel.toggleSplitOrientation()
+                    }
+                    .help("Toggle Split Orientation: \(viewModel.splitOrientation.title) (T)")
+                    .disabled(viewModel.viewerMode != .split && viewModel.viewerMode != .wipe)
+                    .opacity((viewModel.viewerMode == .split || viewModel.viewerMode == .wipe) ? 1.0 : 0.45)
+
+                    toolbarButton(
+                        title: "Sync",
+                        systemImage: "link",
+                        isActive: viewModel.isMirrorZoomPanEnabled
+                    ) {
+                        viewModel.toggleMirrorZoomPan()
+                    }
+                    .help("Mirror / Sync Zoom & Pan across panes (M)")
+
+                    toolbarButton(
+                        title: "Lens",
+                        systemImage: "camera.metering.center.weighted",
+                        isActive: viewModel.lensCorrectionEnabled
+                    ) {
+                        viewModel.toggleLensCorrection()
+                    }
+                    .help(lensHelpText)
+
+                    iconButton("circle.lefthalf.filled", isActive: viewModel.showBackgroundPopover) {
+                        viewModel.showBackgroundPopover.toggle()
+                    }
+                    .popover(isPresented: $viewModel.showBackgroundPopover, arrowEdge: .bottom) {
+                        CanvasBackgroundPopoverView(
+                            luminance: Binding(
+                                get: { viewModel.canvasBackgroundLuminance },
+                                set: { viewModel.setCanvasBackgroundLuminance($0) }
+                            )
+                        )
+                    }
+                    .help("Adjust Canvas Background Darkness (#000000 – #808080)")
+
+                    // Zoom Controls
+                    HStack(spacing: 2) {
+                        compactIconButton("minus") { viewModel.zoomOut() }
+                            .help("Zoom Out (-)")
+
+                        Button {
+                            viewModel.toggleFitAndOneToOne()
+                        } label: {
+                            Text(viewModel.zoomDisplayLabel)
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .foregroundStyle(CullTheme.primaryText)
+                                .frame(minWidth: 32, minHeight: 26, maxHeight: 26)
+                                .padding(.horizontal, 4)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(CullTheme.elevatedSurface)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                                        )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Toggle Fit / 100% 1:1 Pixel Zoom (Z)")
+
+                        compactIconButton("plus") { viewModel.zoomIn() }
+                            .help("Zoom In (+)")
+                    }
+                    .fixedSize(horizontal: true, vertical: true)
+                }
+                .layoutPriority(1)
+
+                Spacer(minLength: 4)
+
+                // Right: Build Previews, Metadata Inspector, Auto-Advance, Undo, Counts, Review & Execute, Settings
+                HStack(spacing: 5) {
+                    if viewModel.currentShootFolder != nil && !viewModel.pairs.isEmpty {
+                        toolbarButton(
+                            title: viewModel.isBuildingPreviews ? "Cancel" : "Previews",
+                            systemImage: "bolt.circle",
+                            isActive: viewModel.isBuildingPreviews
+                        ) {
+                            if viewModel.isBuildingPreviews {
+                                viewModel.cancelBuildingPreviews()
+                            } else {
+                                viewModel.startBuildingPreviews()
+                            }
+                        }
+                        .help(viewModel.isBuildingPreviews
+                              ? "Click to cancel background preview building"
+                              : "Pre-render screen-sized RAW & JPEG proxies to disk cache for instant scrubbing")
+                    }
+
+                    iconButton("info.circle", isActive: viewModel.showMetadataInspector) {
+                        viewModel.toggleMetadataInspector()
+                    }
+                    .help("Toggle EXIF & Fujifilm Recipe Metadata Inspector (I)")
+
+                    toolbarButton(
+                        title: "Auto",
+                        systemImage: "arrow.right.to.line",
+                        isActive: viewModel.autoAdvanceOnFlag
+                    ) {
+                        viewModel.toggleAutoAdvance()
+                    }
+                    .help("Auto-Advance on Flag (\(viewModel.autoAdvanceOnFlag ? "ON" : "OFF"))")
+
+                    iconButton("arrow.uturn.backward") {
+                        viewModel.undoLastFlag()
+                    }
+                    .disabled(!viewModel.canUndo)
+                    .opacity(viewModel.canUndo ? 1.0 : 0.4)
+                    .help("Undo last flag change (⌘Z)")
+
+                    pendingCountsStrip
+
+                    Button {
+                        viewModel.openReviewAndExecute()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.circle")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(viewModel.pendingActionCount > 0
+                                 ? "Review (\(viewModel.pendingActionCount))"
+                                 : "Review")
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: true)
+                        .foregroundStyle(viewModel.pendingActionCount > 0 ? Color.white : CullTheme.mutedText)
+                        .padding(.horizontal, 9)
+                        .frame(height: 26)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(viewModel.pendingActionCount > 0
+                                      ? Color(white: 0.34)
+                                      : CullTheme.elevatedSurface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(viewModel.pendingActionCount > 0
+                                                ? Color(white: 0.58)
+                                                : CullTheme.hairlineBorder,
+                                                lineWidth: 1)
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(viewModel.pendingActionCount == 0 || viewModel.currentShootFolder == nil)
+                    .help("Review & Execute every staged file operation before touching disk")
+
+                    iconButton("gearshape") {
+                        viewModel.showSettingsSheet = true
+                    }
+                    .help("Settings & Preview Cache Cleanup (⌘,)")
+
+                    iconButton("questionmark.circle") {
+                        viewModel.showShortcutsPopover.toggle()
+                    }
+                    .popover(isPresented: $viewModel.showShortcutsPopover, arrowEdge: .bottom) {
+                        ShortcutsPopoverView()
+                    }
+                    .help("Keyboard Shortcuts (?)")
+                }
+                .layoutPriority(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+
+            // Non-blocking background "Build Previews" progress bar with Cancel button
+            if viewModel.isBuildingPreviews, let progress = viewModel.previewBuildProgress {
+                Rectangle()
+                    .fill(CullTheme.hairlineBorder)
+                    .frame(height: 1)
+
+                HStack(spacing: 10) {
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(CullTheme.secondaryText)
+                    Text("Building Previews:")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(CullTheme.primaryText)
+
+                    ProgressView(value: progress.fraction, total: 1.0)
+                        .progressViewStyle(.linear)
+                        .frame(maxWidth: 240)
+
+                    Text("\(progress.completed) / \(progress.total)")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(CullTheme.secondaryText)
+
+                    Text(progress.currentFileName)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(CullTheme.mutedText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Spacer()
+
+                    Button("Cancel") {
+                        viewModel.cancelBuildingPreviews()
+                    }
+                    .controlSize(.mini)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(CullTheme.canvasBackground)
+            }
+        }
+        .background(CullTheme.surfaceBackground)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(CullTheme.hairlineBorder)
+                .frame(height: 1)
+        }
+    }
+
+    private var lensHelpText: String {
+        if viewModel.rawLensCorrectionSupported == false {
+            return "RAW Lens Corrections (L) — No embedded lens profile in this RAW file"
+        }
+        return "Toggle Native RAW Lens Corrections (L): \(viewModel.lensCorrectionEnabled ? "ON" : "OFF")"
+    }
+
+    private var pendingCountsStrip: some View {
+        HStack(spacing: 5) {
+            ForEach(CullFlag.allCases) { flag in
+                let c = viewModel.count(for: flag)
+                HStack(spacing: 2.5) {
+                    Circle()
+                        .fill(flag.badgeColor)
+                        .frame(width: 6, height: 6)
+                        .opacity(c > 0 ? 1.0 : 0.35)
+                    Text("\(c)")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .foregroundStyle(c > 0 ? CullTheme.primaryText : CullTheme.mutedText)
+                }
+                .help("\(flag.title): \(c) staged")
+            }
+        }
+        .padding(.horizontal, 7)
+        .frame(height: 26)
+        .fixedSize(horizontal: true, vertical: true)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(CullTheme.canvasBackground)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                )
+        )
+    }
+
+    private func toolbarButton(
+        title: String,
+        systemImage: String,
+        isActive: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 10))
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: true)
+            .foregroundStyle(isActive ? CullTheme.primaryText : CullTheme.secondaryText)
+            .padding(.horizontal, 7)
+            .frame(height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isActive ? CullTheme.controlActive : CullTheme.elevatedSurface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(isActive ? CullTheme.strongBorder : CullTheme.hairlineBorder, lineWidth: 1)
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func iconButton(
+        _ systemImage: String,
+        isActive: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(isActive ? CullTheme.primaryText : CullTheme.secondaryText)
+                .frame(width: 26, height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isActive ? CullTheme.controlActive : CullTheme.elevatedSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(isActive ? CullTheme.strongBorder : CullTheme.hairlineBorder, lineWidth: 1)
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+    }
+
+    private func compactIconButton(
+        _ systemImage: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(CullTheme.secondaryText)
+                .frame(width: 22, height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(CullTheme.elevatedSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+    }
+}

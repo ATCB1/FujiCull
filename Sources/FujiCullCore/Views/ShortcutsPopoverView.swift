@@ -1,0 +1,82 @@
+import SwiftUI
+
+public struct ShortcutsPopoverView: View {
+    public init() {}
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Keyboard Shortcuts")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(CullTheme.primaryText)
+
+            shortcutSection("Staged Flagging (No Disk Writes)", items: [
+                ("1", "Keep RAW Only (trash JPEG on execute)"),
+                ("2", "Keep JPEG Final (move to FINAL, trash RAW)"),
+                ("3", "Keep Both (JPEG → local JPEG/, keep RAW)"),
+                ("4", "Discard Shot (trash both RAW & JPEG)"),
+                ("5", "Keep JPEG Misc (3–4 MB smart export to misc/)"),
+                ("6", "Keep RAW Misc (convert RAW → 3–4 MB JPEG in misc/)"),
+                ("0 / Delete", "Clear Flag (reset to Unreviewed)"),
+                ("⌘Z / ⇧⌘Z", "Undo / Redo last flag change")
+            ])
+
+            shortcutSection("Viewer, Gallery & Compare Modes", items: [
+                ("G", "Toggle Full-Window Gallery View"),
+                ("Enter", "Open selected Gallery photo in Viewer"),
+                ("Q / W / E / R", "RAW Only / JPEG Only / Split / Wipe"),
+                ("V", "Cycle viewer modes"),
+                ("T", "Toggle Side-by-Side / Top-Bottom split"),
+                ("M", "Toggle Mirror / Sync Zoom & Pan"),
+                ("L", "Toggle Native RAW Lens Corrections"),
+                ("I", "Toggle EXIF & Fujifilm Metadata Inspector"),
+                ("F", "Collapse / Expand Filmstrip")
+            ])
+
+            shortcutSection("Navigation & Zoom", items: [
+                ("← / →", "Previous / Next photo"),
+                ("Z / Double-Click", "Toggle Fit-to-View ↔ 100% (1:1)"),
+                ("+ / -", "Zoom in / out"),
+                ("Pinch / ⌥+Scroll", "Smooth zoom toward cursor"),
+                ("Click-Drag / Scroll", "Pan when zoomed in"),
+                ("⌘I", "Import from SD Card / Folder"),
+                ("⌘O / ⌘,", "Open shoot folder / Settings & Cache")
+            ])
+        }
+        .padding(16)
+        .frame(width: 360)
+        .background(CullTheme.surfaceBackground)
+        .preferredColorScheme(.dark)
+    }
+
+    private func shortcutSection(_ title: String, items: [(String, String)]) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(CullTheme.secondaryText)
+
+            ForEach(items, id: \.0) { key, desc in
+                HStack(spacing: 8) {
+                    Text(key)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(CullTheme.primaryText)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .frame(minWidth: 88, alignment: .center)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(CullTheme.canvasBackground)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                                )
+                        )
+
+                    Text(desc)
+                        .font(.system(size: 11))
+                        .foregroundStyle(CullTheme.secondaryText)
+                    Spacer()
+                }
+            }
+        }
+    }
+}
