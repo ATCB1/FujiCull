@@ -291,6 +291,7 @@ public final class ImageCachePipeline: Sendable {
         pairs: [PhotoPair],
         lensCorrectionEnabled: Bool,
         proxyMaxPixels: Int = 2560,
+        maxCacheBytes: Int64 = 2 * 1024 * 1024 * 1024,
         onProgress: @escaping @Sendable (PreviewBuildProgress) -> Void
     ) async {
         var targets: [(URL, ImageRole)] = []
@@ -368,7 +369,7 @@ public final class ImageCachePipeline: Sendable {
         }
 
         // Prevent disk cache from growing unbounded
-        diskCache.trimIfExceeding()
+        diskCache.trimIfExceeding(maxBytes: maxCacheBytes)
     }
 
     public func clearMemoryCaches() {

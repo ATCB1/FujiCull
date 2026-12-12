@@ -8,6 +8,7 @@ public struct MetadataInspectorView: View {
     public let isLoading: Bool
     public let rawLensProfileSupported: Bool?
     public let visibleFields: Set<MetadataField>
+    public let appearanceMode: AppAppearanceMode
     public let onToggleField: (MetadataField) -> Void
     public let onApplyFieldPreset: (Set<MetadataField>) -> Void
     public let onClose: () -> Void
@@ -20,6 +21,7 @@ public struct MetadataInspectorView: View {
         isLoading: Bool,
         rawLensProfileSupported: Bool?,
         visibleFields: Set<MetadataField>,
+        appearanceMode: AppAppearanceMode = .dark,
         onToggleField: @escaping (MetadataField) -> Void,
         onApplyFieldPreset: @escaping (Set<MetadataField>) -> Void,
         onClose: @escaping () -> Void
@@ -29,6 +31,7 @@ public struct MetadataInspectorView: View {
         self.isLoading = isLoading
         self.rawLensProfileSupported = rawLensProfileSupported
         self.visibleFields = visibleFields
+        self.appearanceMode = appearanceMode
         self.onToggleField = onToggleField
         self.onApplyFieldPreset = onApplyFieldPreset
         self.onClose = onClose
@@ -253,7 +256,7 @@ public struct MetadataInspectorView: View {
         .padding(14)
         .frame(width: 280)
         .background(CullTheme.surfaceBackground)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(appearanceMode.preferredColorScheme)
     }
 
     private func toggleGroup(_ title: String, fields: [MetadataField]) -> some View {

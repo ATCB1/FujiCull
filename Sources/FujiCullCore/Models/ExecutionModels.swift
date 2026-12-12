@@ -229,6 +229,12 @@ public struct BatchExecutionResult: Sendable {
     public let failures: [OperationFailure]
     public let incompletePairIDs: Set<String>
     public let stateFileRemoved: Bool
+    /// Updated shoot folder URL if a pass counter suffix (e.g. `10-12-26 2P`) was appended.
+    public let renamedShootFolderURL: URL?
+    /// True if the shoot folder no longer contained any images after execution and was deleted (moved to Trash).
+    public let deletedEmptyShootFolder: Bool
+    /// Optional human-readable notice about post-execution folder cleanup or renaming.
+    public let folderPostActionNote: String?
 
     public var allSucceeded: Bool {
         failures.isEmpty && skippedCount == 0
@@ -245,7 +251,10 @@ public struct BatchExecutionResult: Sendable {
         skippedCount: Int,
         failures: [OperationFailure],
         incompletePairIDs: Set<String>,
-        stateFileRemoved: Bool
+        stateFileRemoved: Bool,
+        renamedShootFolderURL: URL? = nil,
+        deletedEmptyShootFolder: Bool = false,
+        folderPostActionNote: String? = nil
     ) {
         self.movedToFinalCount = movedToFinalCount
         self.exportedToMiscCount = exportedToMiscCount
@@ -258,5 +267,8 @@ public struct BatchExecutionResult: Sendable {
         self.failures = failures
         self.incompletePairIDs = incompletePairIDs
         self.stateFileRemoved = stateFileRemoved
+        self.renamedShootFolderURL = renamedShootFolderURL
+        self.deletedEmptyShootFolder = deletedEmptyShootFolder
+        self.folderPostActionNote = folderPostActionNote
     }
 }

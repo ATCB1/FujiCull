@@ -268,7 +268,7 @@ private struct FilmstripItemView: View {
                                 Text("\(pos + 1)/\(burst.count)")
                                     .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
                             }
-                            .foregroundStyle(CullTheme.primaryText)
+                            .foregroundStyle(Color.white.opacity(0.92))
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1.5)
                             .background(
@@ -295,7 +295,7 @@ private struct FilmstripItemView: View {
                     HStack {
                         Text(pair.pairType.badgeLabel)
                             .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(CullTheme.primaryText)
+                            .foregroundStyle(Color.white.opacity(0.92))
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1.5)
                             .background(
@@ -337,10 +337,10 @@ private struct FilmstripItemView: View {
         .padding(4)
         .background(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(isSelected ? CullTheme.elevatedSurface : (burstGroup != nil ? Color(white: 0.16) : Color.clear))
+                .fill(isSelected ? CullTheme.elevatedSurface : (burstGroup != nil ? CullTheme.surfaceBackground : Color.clear))
                 .overlay(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .stroke(isSelected ? Color(white: 0.80) : Color.clear, lineWidth: 1.5)
+                        .stroke(isSelected ? CullTheme.primaryText.opacity(0.8) : Color.clear, lineWidth: 1.5)
                 )
         )
         .task(id: pair.thumbnailSourceURL) {

@@ -410,38 +410,38 @@ public struct ViewerCanvasView: View {
         HStack(spacing: 6) {
             Text(text)
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .foregroundStyle(CullTheme.primaryText)
+                .foregroundStyle(Color.white.opacity(0.94))
 
             if let detail, !detail.isEmpty, detail != text {
                 Text(detail)
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(CullTheme.secondaryText)
+                    .foregroundStyle(Color.white.opacity(0.72))
             }
 
             if let zoomText {
                 Text("·")
-                    .foregroundStyle(CullTheme.mutedText)
+                    .foregroundStyle(Color.white.opacity(0.48))
                 Text(zoomText)
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(CullTheme.secondaryText)
+                    .foregroundStyle(Color.white.opacity(0.75))
             }
 
             if let statusTag {
                 Text("·")
-                    .foregroundStyle(CullTheme.mutedText)
+                    .foregroundStyle(Color.white.opacity(0.48))
                 Text(statusTag)
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(CullTheme.secondaryText)
+                    .foregroundStyle(Color.white.opacity(0.75))
             }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(
             RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .fill(Color(white: 0.10, opacity: 0.78))
+                .fill(Color(white: 0.10, opacity: 0.80))
                 .overlay(
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .stroke(Color(white: 0.30, opacity: 0.5), lineWidth: 0.5)
+                        .stroke(Color(white: 0.35, opacity: 0.55), lineWidth: 0.5)
                 )
         )
     }
@@ -464,7 +464,7 @@ public struct ViewerCanvasView: View {
         .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color(white: 0.14, opacity: 0.88))
+                .fill(CullTheme.surfaceBackground.opacity(0.92))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .stroke(CullTheme.hairlineBorder, lineWidth: 1)

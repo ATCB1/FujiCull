@@ -63,9 +63,150 @@ public struct ImportPhotoItem: Identifiable, Hashable, Sendable {
     }
 }
 
+public enum ImportDateFilterMode: String, CaseIterable, Identifiable, Sendable {
+    case scrollBuckets
+    case singleDate
+    case customRange
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .scrollBuckets: return "Scroll Ranges"
+        case .singleDate: return "Single Date"
+        case .customRange: return "Date Range"
+        }
+    }
+}
+
+/// A discrete scrollable date window representing up to `spanDays` consecutive shooting days.
+public struct ImportDateBucket: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let startDayKey: String
+    public let endDayKey: String
+    public let displayLabel: String
+    public let yearLabel: String
+    public let itemCount: Int
+
+    public init(
+        startDayKey: String,
+        endDayKey: String,
+        displayLabel: String,
+        yearLabel: String,
+        itemCount: Int
+    ) {
+        self.id = "\(startDayKey)..\(endDayKey)"
+        self.startDayKey = startDayKey
+        self.endDayKey = endDayKey
+        self.displayLabel = displayLabel
+        self.yearLabel = yearLabel
+        self.itemCount = itemCount
+    }
+
+    public func contains(dayKey: String) -> Bool {
+        dayKey >= startDayKey && dayKey <= endDayKey
+    }
+}
+
 /// Pure date-cutoff & group partitioning helpers for the SD Card Importer.
 public struct ImportGroupingEngine: Sendable {
     public init() {}
+
+    /// Parses a `YYYY-MM-DD` day key into a local-calendar midnight `Date`.
+    public static func date(fromDayKey dayKey: String, calendar: Calendar = .current) -> Date? {
+        let parts = dayKey.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+    }
+
+    /// Groups chronologically sorted photos into discrete scrollable N-day buckets (e.g., 3-day chunks),
+    /// starting each chunk on the next shooting day with photos so empty multi-week gaps are skipped cleanly.
+    public static func buildScrollDateBuckets(
+        for sortedItems: [ImportPhotoItem],
+        cutoffHour: Int,
+        spanDays: Int,
+        calendar: Calendar = .current
+    ) -> [ImportDateBucket] {
+        guard !sortedItems.isEmpty else { return [] }
+        let clampedSpan = max(1, min(spanDays, 30))
+
+        // Count items per logical shooting day key in chronological order
+        var dayOrder: [String] = []
+        var countsByDay: [String: Int] = [:]
+        for item in sortedItems {
+            let key = shootingDayString(for: item.captureDate, cutoffHour: cutoffHour, calendar: calendar)
+            if countsByDay[key] == nil {
+                dayOrder.append(key)
+            }
+            countsByDay[key, default: 0] += 1
+        }
+        dayOrder.sort()
+
+        let shortFormatter = DateFormatter()
+        shortFormatter.locale = Locale(identifier: "en_US_POSIX")
+        shortFormatter.dateFormat = "MMM d"
+
+        let yearFormatter = DateFormatter()
+        yearFormatter.locale = Locale(identifier: "en_US_POSIX")
+        yearFormatter.dateFormat = "yyyy"
+
+        var buckets: [ImportDateBucket] = []
+        var idx = 0
+
+        while idx < dayOrder.count {
+            let startKey = dayOrder[idx]
+            guard let startDate = date(fromDayKey: startKey, calendar: calendar) else {
+                let count = countsByDay[startKey] ?? 0
+                buckets.append(
+                    ImportDateBucket(
+                        startDayKey: startKey,
+                        endDayKey: startKey,
+                        displayLabel: startKey,
+                        yearLabel: String(startKey.prefix(4)),
+                        itemCount: count
+                    )
+                )
+                idx += 1
+                continue
+            }
+
+            let windowEndDate = calendar.date(byAdding: .day, value: clampedSpan - 1, to: startDate) ?? startDate
+            let windowMaxKey = shootingDayString(for: windowEndDate, cutoffHour: 0, calendar: calendar)
+
+            var actualEndKey = startKey
+            var actualEndDate = startDate
+            var totalItems = 0
+
+            while idx < dayOrder.count && dayOrder[idx] <= windowMaxKey {
+                let key = dayOrder[idx]
+                actualEndKey = key
+                if let d = date(fromDayKey: key, calendar: calendar) {
+                    actualEndDate = d
+                }
+                totalItems += countsByDay[key] ?? 0
+                idx += 1
+            }
+
+            let label: String
+            if startKey == actualEndKey {
+                label = shortFormatter.string(from: startDate)
+            } else {
+                label = "\(shortFormatter.string(from: startDate)) – \(shortFormatter.string(from: actualEndDate))"
+            }
+
+            buckets.append(
+                ImportDateBucket(
+                    startDayKey: startKey,
+                    endDayKey: actualEndKey,
+                    displayLabel: label,
+                    yearLabel: yearFormatter.string(from: startDate),
+                    itemCount: totalItems
+                )
+            )
+        }
+
+        return buckets
+    }
 
     /// Computes the logical shooting day (`YYYY-MM-DD`) applying a late-night `cutoffHour` (default `4` = 4:00 AM)
     /// so shots taken past midnight (e.g., 01:30 AM) remain grouped with the previous night's shoot.

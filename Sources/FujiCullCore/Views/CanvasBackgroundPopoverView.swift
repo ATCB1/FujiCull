@@ -1,9 +1,10 @@
 import SwiftUI
 
 /// Compact toolbar popover to adjust the neutral greyscale canvas background behind images
-/// from pure black (#000000) through neutral dark greys to mid-grey (#808080).
+/// from pure black (#000000) through neutral greys to white (#FFFFFF) in both Light & Dark modes.
 public struct CanvasBackgroundPopoverView: View {
     @Binding public var luminance: Double
+    public let appearanceMode: AppAppearanceMode
 
     private struct Preset: Identifiable {
         let id: String
@@ -14,12 +15,14 @@ public struct CanvasBackgroundPopoverView: View {
     private let presets: [Preset] = [
         Preset(id: "black", label: "Black", value: 0.0),
         Preset(id: "dark", label: "Dark", value: 30.0 / 255.0),
-        Preset(id: "charcoal", label: "Charcoal", value: 56.0 / 255.0),
-        Preset(id: "mid", label: "Mid Grey", value: 128.0 / 255.0)
+        Preset(id: "mid", label: "Mid Grey", value: 128.0 / 255.0),
+        Preset(id: "light", label: "Light", value: 228.0 / 255.0),
+        Preset(id: "white", label: "White", value: 1.0)
     ]
 
-    public init(luminance: Binding<Double>) {
+    public init(luminance: Binding<Double>, appearanceMode: AppAppearanceMode = .dark) {
         self._luminance = luminance
+        self.appearanceMode = appearanceMode
     }
 
     private var hexLabel: String {
@@ -45,18 +48,18 @@ public struct CanvasBackgroundPopoverView: View {
                     .frame(width: 14, height: 14)
                     .overlay(RoundedRectangle(cornerRadius: 3).stroke(CullTheme.hairlineBorder, lineWidth: 1))
 
-                Slider(value: $luminance, in: 0.0...(128.0 / 255.0))
+                Slider(value: $luminance, in: 0.0...1.0)
                     .controlSize(.small)
 
                 RoundedRectangle(cornerRadius: 3)
-                    .fill(Color(white: 128.0 / 255.0))
+                    .fill(Color.white)
                     .frame(width: 14, height: 14)
                     .overlay(RoundedRectangle(cornerRadius: 3).stroke(CullTheme.hairlineBorder, lineWidth: 1))
             }
 
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 ForEach(presets) { preset in
-                    let isActive = abs(luminance - preset.value) < 0.015
+                    let isActive = abs(luminance - preset.value) < 0.02
                     Button {
                         luminance = preset.value
                     } label: {
@@ -66,11 +69,12 @@ public struct CanvasBackgroundPopoverView: View {
                                 .frame(height: 18)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .stroke(isActive ? Color(white: 0.85) : CullTheme.hairlineBorder, lineWidth: isActive ? 1.5 : 1)
+                                        .stroke(isActive ? CullTheme.primaryText : CullTheme.hairlineBorder, lineWidth: isActive ? 1.5 : 1)
                                 )
                             Text(preset.label)
-                                .font(.system(size: 9.5, weight: isActive ? .semibold : .regular))
+                                .font(.system(size: 9, weight: isActive ? .semibold : .regular))
                                 .foregroundStyle(isActive ? CullTheme.primaryText : CullTheme.secondaryText)
+                                .lineLimit(1)
                         }
                         .frame(maxWidth: .infinity)
                     }
@@ -79,8 +83,8 @@ public struct CanvasBackgroundPopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 256)
+        .frame(width: 280)
         .background(CullTheme.surfaceBackground)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(appearanceMode.preferredColorScheme)
     }
 }

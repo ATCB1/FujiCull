@@ -30,7 +30,61 @@ public struct TopToolbarView: View {
                     }
                     .help("Import photos from SD Card or Folder into EDITING/ (⌘I)")
 
-                    if let relPath = viewModel.relativeShootPath {
+                    // Workspace Mode Switcher: Cull vs Final Photo Library (locked to 26pt height)
+                    HStack(spacing: 2) {
+                        workspaceSwitchButton(
+                            title: "Cull",
+                            systemImage: "slider.horizontal.below.rectangle",
+                            isActive: !viewModel.isLibraryMode
+                        ) {
+                            viewModel.setLibraryMode(false)
+                        }
+                        .help("Switch to Culling Workspace (⌘L)")
+
+                        workspaceSwitchButton(
+                            title: "Library",
+                            systemImage: "photo.on.rectangle.angled",
+                            isActive: viewModel.isLibraryMode
+                        ) {
+                            viewModel.setLibraryMode(true)
+                        }
+                        .help("Browse Final Photo Library chronologically (⌘L)")
+                    }
+                    .padding(2)
+                    .frame(height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(CullTheme.canvasBackground)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                            )
+                    )
+                    .fixedSize(horizontal: true, vertical: true)
+                    .layoutPriority(2)
+
+                    if viewModel.isLibraryMode {
+                        if let finalRoot = viewModel.finalRoot {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Final Photo Library")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(CullTheme.primaryText)
+                                    .lineLimit(1)
+                                Text("\(finalRoot.lastPathComponent) · \(viewModel.libraryViewModel.allItems.count) photos")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(CullTheme.secondaryText)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .frame(minWidth: 120, maxWidth: 260, alignment: .leading)
+                            .layoutPriority(-1)
+                        } else {
+                            Text("Final Root not configured")
+                                .font(.system(size: 11))
+                                .foregroundStyle(CullTheme.mutedText)
+                                .lineLimit(1)
+                        }
+                    } else if let relPath = viewModel.relativeShootPath {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(relPath.isEmpty ? (viewModel.currentShootFolder?.lastPathComponent ?? "") : relPath)
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -84,7 +138,8 @@ public struct TopToolbarView: View {
 
                 Spacer(minLength: 4)
 
-                // Center: Gallery toggle (G) + Viewer Mode Segmented Control + Orientation + Mirror + Lens + BG + Zoom
+                // Center: Culling Viewer Controls (hidden when browsing Final Photo Library)
+                if !viewModel.isLibraryMode {
                 HStack(spacing: 5) {
                     toolbarButton(
                         title: "Gallery",
@@ -172,10 +227,11 @@ public struct TopToolbarView: View {
                             luminance: Binding(
                                 get: { viewModel.canvasBackgroundLuminance },
                                 set: { viewModel.setCanvasBackgroundLuminance($0) }
-                            )
+                            ),
+                            appearanceMode: viewModel.appearanceMode
                         )
                     }
-                    .help("Adjust Canvas Background Darkness (#000000 – #808080)")
+                    .help("Adjust Canvas Background Brightness (#000000 – #FFFFFF)")
 
                     // Zoom Controls
                     HStack(spacing: 2) {
@@ -210,12 +266,29 @@ public struct TopToolbarView: View {
                     .fixedSize(horizontal: true, vertical: true)
                 }
                 .layoutPriority(1)
+                }
 
                 Spacer(minLength: 4)
 
                 // Right: Build Previews, Metadata Inspector, Auto-Advance, Undo, Counts, Review & Execute, Settings
                 HStack(spacing: 5) {
-                    if viewModel.currentShootFolder != nil && !viewModel.pairs.isEmpty {
+                    if viewModel.isLibraryMode {
+                        iconButton("circle.lefthalf.filled", isActive: viewModel.showBackgroundPopover) {
+                            viewModel.showBackgroundPopover.toggle()
+                        }
+                        .popover(isPresented: $viewModel.showBackgroundPopover, arrowEdge: .bottom) {
+                            CanvasBackgroundPopoverView(
+                                luminance: Binding(
+                                    get: { viewModel.canvasBackgroundLuminance },
+                                    set: { viewModel.setCanvasBackgroundLuminance($0) }
+                                ),
+                                appearanceMode: viewModel.appearanceMode
+                            )
+                        }
+                        .help("Adjust Canvas Background Brightness")
+                    }
+
+                    if !viewModel.isLibraryMode && viewModel.currentShootFolder != nil && !viewModel.pairs.isEmpty {
                         toolbarButton(
                             title: viewModel.isBuildingPreviews ? "Cancel" : "Previews",
                             systemImage: "bolt.circle",
@@ -232,73 +305,75 @@ public struct TopToolbarView: View {
                               : "Pre-render screen-sized RAW & JPEG proxies to disk cache for instant scrubbing")
                     }
 
-                    iconButton("info.circle", isActive: viewModel.showMetadataInspector) {
-                        viewModel.toggleMetadataInspector()
-                    }
-                    .help("Toggle EXIF & Fujifilm Recipe Metadata Inspector (I)")
-
-                    toolbarButton(
-                        title: "Auto",
-                        systemImage: "arrow.right.to.line",
-                        isActive: viewModel.autoAdvanceOnFlag
-                    ) {
-                        viewModel.toggleAutoAdvance()
-                    }
-                    .help("Auto-Advance on Flag (\(viewModel.autoAdvanceOnFlag ? "ON" : "OFF"))")
-
-                    iconButton("arrow.uturn.backward") {
-                        viewModel.undoLastFlag()
-                    }
-                    .disabled(!viewModel.canUndo)
-                    .opacity(viewModel.canUndo ? 1.0 : 0.4)
-                    .help("Undo last flag change (⌘Z)")
-
-                    pendingCountsStrip
-
-                    Button {
-                        viewModel.openReviewAndExecute()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "checkmark.circle")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(viewModel.pendingActionCount > 0
-                                 ? "Review (\(viewModel.pendingActionCount))"
-                                 : "Review")
-                                .font(.system(size: 11, weight: .semibold))
-                                .lineLimit(1)
+                    if !viewModel.isLibraryMode {
+                        iconButton("info.circle", isActive: viewModel.showMetadataInspector) {
+                            viewModel.toggleMetadataInspector()
                         }
-                        .fixedSize(horizontal: true, vertical: true)
-                        .foregroundStyle(viewModel.pendingActionCount > 0 ? Color.white : CullTheme.mutedText)
-                        .padding(.horizontal, 9)
-                        .frame(height: 26)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(viewModel.pendingActionCount > 0
-                                      ? Color(white: 0.34)
-                                      : CullTheme.elevatedSurface)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .stroke(viewModel.pendingActionCount > 0
-                                                ? Color(white: 0.58)
-                                                : CullTheme.hairlineBorder,
-                                                lineWidth: 1)
-                                )
-                        )
+                        .help("Toggle EXIF & Fujifilm Recipe Metadata Inspector (I)")
+
+                        toolbarButton(
+                            title: "Auto",
+                            systemImage: "arrow.right.to.line",
+                            isActive: viewModel.autoAdvanceOnFlag
+                        ) {
+                            viewModel.toggleAutoAdvance()
+                        }
+                        .help("Auto-Advance on Flag (\(viewModel.autoAdvanceOnFlag ? "ON" : "OFF"))")
+
+                        iconButton("arrow.uturn.backward") {
+                            viewModel.undoLastFlag()
+                        }
+                        .disabled(!viewModel.canUndo)
+                        .opacity(viewModel.canUndo ? 1.0 : 0.4)
+                        .help("Undo last flag change (⌘Z)")
+
+                        pendingCountsStrip
+
+                        Button {
+                            viewModel.openReviewAndExecute()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "checkmark.circle")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text(viewModel.pendingActionCount > 0
+                                     ? "Review (\(viewModel.pendingActionCount))"
+                                     : "Review")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .fixedSize(horizontal: true, vertical: true)
+                            .foregroundStyle(viewModel.pendingActionCount > 0 ? Color.white : CullTheme.mutedText)
+                            .padding(.horizontal, 9)
+                            .frame(height: 26)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(viewModel.pendingActionCount > 0
+                                          ? Color(white: 0.28)
+                                          : CullTheme.elevatedSurface)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .stroke(viewModel.pendingActionCount > 0
+                                                    ? Color(white: 0.50)
+                                                    : CullTheme.hairlineBorder,
+                                                    lineWidth: 1)
+                                    )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(viewModel.pendingActionCount == 0 || viewModel.currentShootFolder == nil)
+                        .help("Review & Execute every staged file operation before touching disk")
                     }
-                    .buttonStyle(.plain)
-                    .disabled(viewModel.pendingActionCount == 0 || viewModel.currentShootFolder == nil)
-                    .help("Review & Execute every staged file operation before touching disk")
 
                     iconButton("gearshape") {
                         viewModel.showSettingsSheet = true
                     }
-                    .help("Settings & Preview Cache Cleanup (⌘,)")
+                    .help("Settings & Preferences (⌘,)")
 
                     iconButton("questionmark.circle") {
                         viewModel.showShortcutsPopover.toggle()
                     }
                     .popover(isPresented: $viewModel.showShortcutsPopover, arrowEdge: .bottom) {
-                        ShortcutsPopoverView()
+                        ShortcutsPopoverView(appearanceMode: viewModel.appearanceMode)
                     }
                     .help("Keyboard Shortcuts (?)")
                 }
@@ -391,6 +466,32 @@ public struct TopToolbarView: View {
                         .stroke(CullTheme.hairlineBorder, lineWidth: 1)
                 )
         )
+    }
+
+    private func workspaceSwitchButton(
+        title: String,
+        systemImage: String,
+        isActive: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 3.5) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 10))
+                Text(title)
+                    .font(.system(size: 11, weight: isActive ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: true)
+            .foregroundStyle(isActive ? CullTheme.primaryText : CullTheme.secondaryText)
+            .padding(.horizontal, 7)
+            .frame(height: 22)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(isActive ? CullTheme.controlActive : Color.clear)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private func toolbarButton(

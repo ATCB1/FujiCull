@@ -31,8 +31,10 @@ public struct BatchExecutionEngine: Sendable {
         editingRoot: URL?,
         finalRoot: URL?,
         pairs: [PhotoPair],
-        decisions: [String: CullFlag]
+        decisions: [String: CullFlag],
+        miscMaxFileSizeMB: Double = 4.0
     ) -> ExecutionPlan {
+        let miscMaxBytes = Int64(round(miscMaxFileSizeMB * 1024.0 * 1024.0))
         let canonicalShoot = PathMirrorService.canonicalDirectoryURL(shootFolder)
         let localJPEGDir = PathMirrorService.localJPEGDirectory(for: canonicalShoot)
 
@@ -134,7 +136,7 @@ public struct BatchExecutionEngine: Sendable {
             case .keepJPEGMisc:
                 needsFinalRoot = true
                 if let jpegURL = pair.jpegURL {
-                    let needsCompress = jpegCompressor.requiresCompression(at: jpegURL)
+                    let needsCompress = jpegCompressor.requiresCompression(at: jpegURL, maxBytes: miscMaxBytes)
                     if needsCompress {
                         jpegsToMiscCompressed += 1
                     } else {
@@ -321,12 +323,17 @@ public struct BatchExecutionEngine: Sendable {
         plan: ExecutionPlan,
         decisions: [String: CullFlag],
         conflictStrategy: ConflictResolutionStrategy,
+        editingRoot: URL? = nil,
         lensCorrectionEnabled: Bool = true,
+        miscMaxFileSizeMB: Double = 4.0,
+        appendPassCounter: Bool = false,
+        deleteEmptyEditingFolder: Bool = false,
         onProgress: @escaping @Sendable (ExecutionProgress) -> Void
     ) async -> BatchExecutionResult {
         let persistence = self.statePersistence
         let compressor = self.jpegCompressor
         let decoder = self.rawDecoder
+        let miscMaxBytes = Int64(round(miscMaxFileSizeMB * 1024.0 * 1024.0))
 
         return await Task.detached(priority: .userInitiated) { () -> BatchExecutionResult in
             let fm = FileManager.default
@@ -519,8 +526,12 @@ public struct BatchExecutionEngine: Sendable {
                             continue
                         }
 
-                        if compressor.requiresCompression(at: op.sourceURL) {
-                            _ = try compressor.compressPreservingMetadata(from: op.sourceURL, to: targetURL)
+                        if compressor.requiresCompression(at: op.sourceURL, maxBytes: miscMaxBytes) {
+                            _ = try compressor.compressPreservingMetadata(
+                                from: op.sourceURL,
+                                to: targetURL,
+                                maxBytes: miscMaxBytes
+                            )
                             var resultingTrashURL: NSURL?
                             try fm.trashItem(at: op.sourceURL, resultingItemURL: &resultingTrashURL)
                             exportedToMisc += 1
@@ -559,6 +570,7 @@ public struct BatchExecutionEngine: Sendable {
                             from: op.sourceURL,
                             to: targetURL,
                             lensCorrectionEnabled: lensCorrectionEnabled,
+                            maxBytes: miscMaxBytes,
                             decoder: decoder
                         )
                         exportedToMisc += 1
@@ -613,6 +625,57 @@ public struct BatchExecutionEngine: Sendable {
                 stateRemoved = remaining.isEmpty
             }
 
+            // V3 Post-Execution Folder Housekeeping:
+            // 1. Delete empty editing folder (via macOS Trash) if zero images remain in it and its local JPEG/ subfolder.
+            // 2. Otherwise, if enabled and all staged operations succeeded, append/increment pass counter (`1P`, `2P`, ...).
+            var renamedFolderURL: URL?
+            var deletedEmptyFolder = false
+            var folderPostNote: String?
+
+            let isEditingRootItself: Bool = {
+                guard let editingRoot else { return false }
+                return PathMirrorService.canonicalDirectoryURL(plan.shootFolder)
+                    == PathMirrorService.canonicalDirectoryURL(editingRoot)
+            }()
+
+            if failures.isEmpty && skippedCount == 0 && !isEditingRootItself {
+                let remainingInFolder = (try? FolderScanner().scan(shootFolder: plan.shootFolder)) ?? []
+                let remainingInLocalJPEG: [PhotoPair] = {
+                    guard fm.fileExists(atPath: plan.localJPEGDirectory.path) else { return [] }
+                    return (try? FolderScanner().scan(shootFolder: plan.localJPEGDirectory)) ?? []
+                }()
+                let hasRemainingImages = !remainingInFolder.isEmpty || !remainingInLocalJPEG.isEmpty
+
+                if !hasRemainingImages && deleteEmptyEditingFolder {
+                    do {
+                        var trashedURL: NSURL?
+                        try fm.trashItem(at: plan.shootFolder, resultingItemURL: &trashedURL)
+                        deletedEmptyFolder = true
+                        folderPostNote = "No images left — moved empty folder \"\(plan.shootFolder.lastPathComponent)\" to macOS Trash."
+                    } catch {
+                        folderPostNote = "Could not delete empty folder \"\(plan.shootFolder.lastPathComponent)\": \(error.localizedDescription)"
+                    }
+                } else if hasRemainingImages && appendPassCounter && plan.stagedPairCount > 0 {
+                    let currentName = plan.shootFolder.lastPathComponent
+                    let nextName = PathMirrorService.incrementingPassSuffix(ofFolderName: currentName)
+                    let targetFolderURL = plan.shootFolder
+                        .deletingLastPathComponent()
+                        .appendingPathComponent(nextName, isDirectory: true)
+
+                    if fm.fileExists(atPath: targetFolderURL.path) {
+                        folderPostNote = "Pass counter rename skipped because \"\(nextName)\" already exists."
+                    } else {
+                        do {
+                            try fm.moveItem(at: plan.shootFolder, to: targetFolderURL)
+                            renamedFolderURL = targetFolderURL
+                            folderPostNote = "Folder updated to \"\(nextName)\" after completing culling pass."
+                        } catch {
+                            folderPostNote = "Could not rename folder to \"\(nextName)\": \(error.localizedDescription)"
+                        }
+                    }
+                }
+            }
+
             return BatchExecutionResult(
                 movedToFinalCount: movedToFinal,
                 exportedToMiscCount: exportedToMisc,
@@ -624,7 +687,10 @@ public struct BatchExecutionEngine: Sendable {
                 skippedCount: skippedCount,
                 failures: failures,
                 incompletePairIDs: incompletePairIDs,
-                stateFileRemoved: stateRemoved
+                stateFileRemoved: stateRemoved,
+                renamedShootFolderURL: renamedFolderURL,
+                deletedEmptyShootFolder: deletedEmptyFolder,
+                folderPostActionNote: folderPostNote
             )
         }.value
     }

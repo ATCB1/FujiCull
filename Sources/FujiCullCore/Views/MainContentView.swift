@@ -11,90 +11,104 @@ public struct MainContentView: View {
         VStack(spacing: 0) {
             TopToolbarView(viewModel: viewModel)
 
-            HStack(spacing: 0) {
-                ZStack {
-                    viewModel.canvasBackgroundColor
-
-                    if viewModel.currentShootFolder != nil && !viewModel.pairs.isEmpty && viewModel.isGalleryMode {
-                        GalleryView(viewModel: viewModel)
-                    } else if let pair = viewModel.currentPair {
-                        ViewerCanvasView(
-                            pair: pair,
-                            viewerMode: viewModel.viewerMode,
-                            splitOrientation: viewModel.splitOrientation,
-                            splitRatio: $viewModel.splitRatio,
-                            wipeFraction: $viewModel.wipeFraction,
-                            rawDecoded: viewModel.currentRAWDecoded,
-                            jpegDecoded: viewModel.currentJPEGDecoded,
-                            isLoadingRAW: viewModel.isLoadingRAW,
-                            isLoadingJPEG: viewModel.isLoadingJPEG,
-                            isUpgradingRAWFullRes: viewModel.isUpgradingRAWFullRes,
-                            isUpgradingJPEGFullRes: viewModel.isUpgradingJPEGFullRes,
-                            rawError: viewModel.rawLoadError,
-                            jpegError: viewModel.jpegLoadError,
-                            lensCorrectionEnabled: viewModel.lensCorrectionEnabled,
-                            canvasBackgroundColor: viewModel.canvasBackgroundColor,
-                            nsCanvasBackgroundColor: viewModel.nsCanvasBackgroundColor,
-                            rawTransform: viewModel.rawTransform,
-                            jpegTransform: viewModel.jpegTransform,
-                            isMirrorEnabled: viewModel.isMirrorZoomPanEnabled,
-                            onRAWTransformChange: { viewModel.updateRAWTransform($0) },
-                            onJPEGTransformChange: { viewModel.updateJPEGTransform($0) },
-                            onFitScaleMeasured: { viewModel.activeFitScale = $0 }
-                        )
-                    } else {
-                        emptyStateView
-                    }
-
-                    // Lightweight transient HUD toast (top-center)
-                    if let hud = viewModel.hudMessage {
-                        VStack {
-                            Text(hud)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(CullTheme.primaryText)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(
-                                    Capsule(style: .continuous)
-                                        .fill(Color(white: 0.14, opacity: 0.90))
-                                        .overlay(
-                                            Capsule(style: .continuous)
-                                                .stroke(CullTheme.strongBorder, lineWidth: 1)
-                                        )
-                                )
-                                .padding(.top, 14)
-                            Spacer()
-                        }
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
-                    }
-                }
+            if viewModel.isLibraryMode {
+                FinalLibraryView(
+                    libraryVM: viewModel.libraryViewModel,
+                    mainVM: viewModel
+                )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HStack(spacing: 0) {
+                    ZStack {
+                        viewModel.canvasBackgroundColor
 
-                // Toggleable EXIF & Fujifilm Recipe Metadata Inspector
-                if viewModel.showMetadataInspector, let pair = viewModel.currentPair {
-                    MetadataInspectorView(
-                        pair: pair,
-                        metadata: viewModel.currentMetadata,
-                        isLoading: viewModel.isLoadingMetadata,
-                        rawLensProfileSupported: viewModel.rawLensCorrectionSupported,
-                        visibleFields: viewModel.visibleMetadataFields,
-                        onToggleField: { viewModel.toggleMetadataField($0) },
-                        onApplyFieldPreset: { viewModel.applyMetadataFieldPreset($0) },
-                        onClose: { viewModel.toggleMetadataInspector() }
-                    )
+                        if viewModel.currentShootFolder != nil && !viewModel.pairs.isEmpty && viewModel.isGalleryMode {
+                            GalleryView(viewModel: viewModel)
+                        } else if let pair = viewModel.currentPair {
+                            ViewerCanvasView(
+                                pair: pair,
+                                viewerMode: viewModel.viewerMode,
+                                splitOrientation: viewModel.splitOrientation,
+                                splitRatio: $viewModel.splitRatio,
+                                wipeFraction: $viewModel.wipeFraction,
+                                rawDecoded: viewModel.currentRAWDecoded,
+                                jpegDecoded: viewModel.currentJPEGDecoded,
+                                isLoadingRAW: viewModel.isLoadingRAW,
+                                isLoadingJPEG: viewModel.isLoadingJPEG,
+                                isUpgradingRAWFullRes: viewModel.isUpgradingRAWFullRes,
+                                isUpgradingJPEGFullRes: viewModel.isUpgradingJPEGFullRes,
+                                rawError: viewModel.rawLoadError,
+                                jpegError: viewModel.jpegLoadError,
+                                lensCorrectionEnabled: viewModel.lensCorrectionEnabled,
+                                canvasBackgroundColor: viewModel.canvasBackgroundColor,
+                                nsCanvasBackgroundColor: viewModel.nsCanvasBackgroundColor,
+                                rawTransform: viewModel.rawTransform,
+                                jpegTransform: viewModel.jpegTransform,
+                                isMirrorEnabled: viewModel.isMirrorZoomPanEnabled,
+                                onRAWTransformChange: { viewModel.updateRAWTransform($0) },
+                                onJPEGTransformChange: { viewModel.updateJPEGTransform($0) },
+                                onFitScaleMeasured: { viewModel.activeFitScale = $0 }
+                            )
+                        } else {
+                            emptyStateView
+                        }
+
+                        // Lightweight transient HUD toast (top-center)
+                        if let hud = viewModel.hudMessage {
+                            VStack {
+                                Text(hud)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(CullTheme.primaryText)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(CullTheme.surfaceBackground.opacity(0.94))
+                                            .overlay(
+                                                Capsule(style: .continuous)
+                                                    .stroke(CullTheme.strongBorder, lineWidth: 1)
+                                            )
+                                            .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
+                                    )
+                                    .padding(.top, 14)
+                                Spacer()
+                            }
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    // Toggleable EXIF & Fujifilm Recipe Metadata Inspector
+                    if viewModel.showMetadataInspector, let pair = viewModel.currentPair {
+                        MetadataInspectorView(
+                            pair: pair,
+                            metadata: viewModel.currentMetadata,
+                            isLoading: viewModel.isLoadingMetadata,
+                            rawLensProfileSupported: viewModel.rawLensCorrectionSupported,
+                            visibleFields: viewModel.visibleMetadataFields,
+                            appearanceMode: viewModel.appearanceMode,
+                            onToggleField: { viewModel.toggleMetadataField($0) },
+                            onApplyFieldPreset: { viewModel.applyMetadataFieldPreset($0) },
+                            onClose: { viewModel.toggleMetadataInspector() }
+                        )
+                    }
                 }
-            }
 
-            // Collapsible Bottom Filmstrip (hidden while full-window Gallery View is active)
-            if viewModel.currentShootFolder != nil && !viewModel.isGalleryMode {
-                FilmstripView(viewModel: viewModel)
+                // Collapsible Bottom Filmstrip (hidden while full-window Gallery View is active)
+                if viewModel.currentShootFolder != nil && !viewModel.isGalleryMode {
+                    FilmstripView(viewModel: viewModel)
+                }
             }
         }
         .background(viewModel.canvasBackgroundColor)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(viewModel.appearanceMode.preferredColorScheme)
         .onAppear {
+            viewModel.applyAppearanceToWindows()
             viewModel.installKeyboardMonitor()
+        }
+        .onChange(of: viewModel.appearanceMode) { _, _ in
+            viewModel.applyAppearanceToWindows()
         }
         .onDisappear {
             viewModel.removeKeyboardMonitor()
@@ -105,6 +119,7 @@ public struct MainContentView: View {
                 finalRoot: viewModel.finalRoot,
                 currentShootFolder: viewModel.currentShootFolder,
                 candidateShootFolders: viewModel.candidateShootFolders,
+                appearanceMode: viewModel.appearanceMode,
                 onSelectEditingRoot: { viewModel.setEditingRoot($0) },
                 onSelectFinalRoot: { viewModel.setFinalRoot($0) },
                 onOpenShootFolder: { viewModel.openShootFolder($0) }
@@ -120,8 +135,11 @@ public struct MainContentView: View {
             SDCardImportSheet(
                 editingRoot: viewModel.editingRoot,
                 dayCutoffHour: viewModel.importDayCutoffHour,
+                scrollSpanDays: viewModel.importScrollSpanDays,
+                appearanceMode: viewModel.appearanceMode,
                 imagePipeline: viewModel.imagePipeline,
                 onDayCutoffChanged: { viewModel.setImportDayCutoffHour($0) },
+                onScrollSpanChanged: { viewModel.setImportScrollSpanDays($0) },
                 onOpenImportedFolder: { importedURL in
                     viewModel.refreshCandidateShootFolders()
                     viewModel.openShootFolder(importedURL)
@@ -194,6 +212,13 @@ public struct MainContentView: View {
                         viewModel.showFolderSetupSheet = true
                     }
                     .controlSize(.large)
+
+                    if viewModel.finalRoot != nil {
+                        Button("Browse Final Library") {
+                            viewModel.setLibraryMode(true)
+                        }
+                        .controlSize(.large)
+                    }
                 }
             } else if !viewModel.pairs.isEmpty && viewModel.filteredPairs.isEmpty {
                 Text("No Shots in \"\(viewModel.activeFilter.title)\"")

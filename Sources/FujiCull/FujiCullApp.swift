@@ -14,7 +14,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async {
             for window in NSApp.windows {
                 window.backgroundColor = CullTheme.nsCanvasBackground
-                window.appearance = NSAppearance(named: .darkAqua)
                 window.makeKeyAndOrderFront(nil)
             }
         }
@@ -61,10 +60,15 @@ struct FujiCullApp: App {
                 }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
 
-                Button("Settings & Preview Cache…") {
+                Button("Settings & Preferences…") {
                     viewModel.showSettingsSheet = true
                 }
                 .keyboardShortcut(",", modifiers: [.command])
+
+                Button(viewModel.isLibraryMode ? "Switch to Culling Workspace" : "Browse Final Photo Library") {
+                    viewModel.toggleLibraryMode()
+                }
+                .keyboardShortcut("l", modifiers: [.command])
 
                 Divider()
 

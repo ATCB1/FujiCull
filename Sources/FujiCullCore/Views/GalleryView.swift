@@ -307,7 +307,7 @@ private struct GalleryTileView: View {
                                                 .font(.system(size: 9, weight: .semibold, design: .monospaced))
                                         }
                                     }
-                                    .foregroundStyle(CullTheme.primaryText)
+                                    .foregroundStyle(Color.white.opacity(0.92))
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 2)
                                     .background(
@@ -341,7 +341,7 @@ private struct GalleryTileView: View {
                         HStack {
                             Text(item.pair.pairType.badgeLabel)
                                 .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(CullTheme.primaryText)
+                                .foregroundStyle(Color.white.opacity(0.92))
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 2)
                                 .background(
@@ -383,7 +383,7 @@ private struct GalleryTileView: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .stroke(
-                            isSelected ? Color(white: 0.85) : (item.burstGroup != nil ? Color(white: 0.42) : CullTheme.hairlineBorder),
+                            isSelected ? CullTheme.primaryText.opacity(0.85) : (item.burstGroup != nil ? CullTheme.strongBorder : CullTheme.hairlineBorder),
                             lineWidth: isSelected ? 1.8 : 1.0
                         )
                 )

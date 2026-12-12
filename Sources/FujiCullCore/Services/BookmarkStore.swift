@@ -1,7 +1,7 @@
 import Foundation
 
-/// Persists configured root directories, last active shoot folder, and V2 preferences in UserDefaults,
-/// using security-scoped bookmarks when sandboxed and standard bookmarks / paths for unsandboxed SPM binaries.
+/// Persists configured root directories, last active shoot folder, and all V3 preferences in UserDefaults,
+/// using security-scoped bookmarks when sandboxed and standard bookmarks / paths for unsandboxed binaries.
 @MainActor
 public final class BookmarkStore {
     private enum Keys {
@@ -19,6 +19,17 @@ public final class BookmarkStore {
         static let visibleMetadataFields = "FujiCull.visibleMetadataFields"
         static let burstThresholdSeconds = "FujiCull.burstThresholdSeconds"
         static let importDayCutoffHour = "FujiCull.importDayCutoffHour"
+        // V3 Settings
+        static let appearanceMode = "FujiCull.appearanceMode"
+        static let appendPassCounterOnExecute = "FujiCull.appendPassCounterOnExecute"
+        static let deleteEmptyEditingFolders = "FujiCull.deleteEmptyEditingFolders"
+        static let preserveZoomAcrossBursts = "FujiCull.preserveZoomAcrossBursts"
+        static let showHUDNotifications = "FujiCull.showHUDNotifications"
+        static let defaultLaunchView = "FujiCull.defaultLaunchView"
+        static let defaultSplitOrientation = "FujiCull.defaultSplitOrientation"
+        static let miscMaxFileSizeMB = "FujiCull.miscMaxFileSizeMB"
+        static let previewCacheMaxGB = "FujiCull.previewCacheMaxGB"
+        static let importScrollSpanDays = "FujiCull.importScrollSpanDays"
     }
 
     private let defaults: UserDefaults
@@ -52,6 +63,98 @@ public final class BookmarkStore {
         loadURL(bookmarkKey: Keys.lastShootBookmark, pathKey: Keys.lastShootPath)
     }
 
+    public var appearanceMode: AppAppearanceMode {
+        get {
+            guard let raw = defaults.string(forKey: Keys.appearanceMode),
+                  let mode = AppAppearanceMode(rawValue: raw) else {
+                return .dark
+            }
+            return mode
+        }
+        set { defaults.set(newValue.rawValue, forKey: Keys.appearanceMode) }
+    }
+
+    public var appendPassCounterOnExecute: Bool {
+        get {
+            if defaults.object(forKey: Keys.appendPassCounterOnExecute) == nil { return true }
+            return defaults.bool(forKey: Keys.appendPassCounterOnExecute)
+        }
+        set { defaults.set(newValue, forKey: Keys.appendPassCounterOnExecute) }
+    }
+
+    public var deleteEmptyEditingFolders: Bool {
+        get {
+            if defaults.object(forKey: Keys.deleteEmptyEditingFolders) == nil { return true }
+            return defaults.bool(forKey: Keys.deleteEmptyEditingFolders)
+        }
+        set { defaults.set(newValue, forKey: Keys.deleteEmptyEditingFolders) }
+    }
+
+    public var preserveZoomAcrossBursts: Bool {
+        get {
+            if defaults.object(forKey: Keys.preserveZoomAcrossBursts) == nil { return true }
+            return defaults.bool(forKey: Keys.preserveZoomAcrossBursts)
+        }
+        set { defaults.set(newValue, forKey: Keys.preserveZoomAcrossBursts) }
+    }
+
+    public var showHUDNotifications: Bool {
+        get {
+            if defaults.object(forKey: Keys.showHUDNotifications) == nil { return true }
+            return defaults.bool(forKey: Keys.showHUDNotifications)
+        }
+        set { defaults.set(newValue, forKey: Keys.showHUDNotifications) }
+    }
+
+    public var defaultLaunchView: DefaultLaunchView {
+        get {
+            guard let raw = defaults.string(forKey: Keys.defaultLaunchView),
+                  let view = DefaultLaunchView(rawValue: raw) else {
+                return .split
+            }
+            return view
+        }
+        set { defaults.set(newValue.rawValue, forKey: Keys.defaultLaunchView) }
+    }
+
+    public var defaultSplitOrientation: SplitOrientation {
+        get {
+            guard let raw = defaults.string(forKey: Keys.defaultSplitOrientation),
+                  let orientation = SplitOrientation(rawValue: raw) else {
+                return .horizontal
+            }
+            return orientation
+        }
+        set { defaults.set(newValue.rawValue, forKey: Keys.defaultSplitOrientation) }
+    }
+
+    /// Maximum size ceiling in MB for Keep JPEG Misc / Keep RAW Misc smart compression (default 4.0 MB).
+    public var miscMaxFileSizeMB: Double {
+        get {
+            if defaults.object(forKey: Keys.miscMaxFileSizeMB) == nil { return 4.0 }
+            return min(max(defaults.double(forKey: Keys.miscMaxFileSizeMB), 2.0), 8.0)
+        }
+        set { defaults.set(min(max(newValue, 2.0), 8.0), forKey: Keys.miscMaxFileSizeMB) }
+    }
+
+    /// Disk cache size cap in GB for Application Support preview proxies (default 2 GB).
+    public var previewCacheMaxGB: Int {
+        get {
+            if defaults.object(forKey: Keys.previewCacheMaxGB) == nil { return 2 }
+            return min(max(defaults.integer(forKey: Keys.previewCacheMaxGB), 1), 16)
+        }
+        set { defaults.set(min(max(newValue, 1), 16), forKey: Keys.previewCacheMaxGB) }
+    }
+
+    /// Default discrete scroll-bucket span in days for the SD Card Importer (default 3 days).
+    public var importScrollSpanDays: Int {
+        get {
+            if defaults.object(forKey: Keys.importScrollSpanDays) == nil { return 3 }
+            return min(max(defaults.integer(forKey: Keys.importScrollSpanDays), 1), 30)
+        }
+        set { defaults.set(min(max(newValue, 1), 30), forKey: Keys.importScrollSpanDays) }
+    }
+
     public var autoAdvanceOnFlag: Bool {
         get {
             if defaults.object(forKey: Keys.autoAdvanceOnFlag) == nil { return true }
@@ -76,16 +179,16 @@ public final class BookmarkStore {
         set { defaults.set(newValue, forKey: Keys.lensCorrectionEnabled) }
     }
 
-    /// Canvas background greyscale luminance in `[0.0, 0.50]` (`#000000` to `#808080`). Default: `#1E1E1E` (`30/255`).
+    /// Canvas background greyscale luminance in `[0.0, 1.0]` (`#000000` to `#FFFFFF`). Default: `#1E1E1E` (`30/255`).
     public var canvasBackgroundLuminance: Double {
         get {
             if defaults.object(forKey: Keys.canvasBackgroundLuminance) == nil {
                 return 30.0 / 255.0
             }
-            return min(max(defaults.double(forKey: Keys.canvasBackgroundLuminance), 0.0), 0.50196)
+            return min(max(defaults.double(forKey: Keys.canvasBackgroundLuminance), 0.0), 1.0)
         }
         set {
-            defaults.set(min(max(newValue, 0.0), 0.50196), forKey: Keys.canvasBackgroundLuminance)
+            defaults.set(min(max(newValue, 0.0), 1.0), forKey: Keys.canvasBackgroundLuminance)
         }
     }
 
@@ -106,7 +209,6 @@ public final class BookmarkStore {
         }
     }
 
-    /// Fallback capture-timestamp proximity threshold for burst grouping (default `1.5` seconds).
     public var burstThresholdSeconds: Double {
         get {
             if defaults.object(forKey: Keys.burstThresholdSeconds) == nil { return 1.5 }
@@ -117,7 +219,6 @@ public final class BookmarkStore {
         }
     }
 
-    /// Day-cutoff hour for SD card import grouping (default `4` = 4:00 AM).
     public var importDayCutoffHour: Int {
         get {
             if defaults.object(forKey: Keys.importDayCutoffHour) == nil { return 4 }

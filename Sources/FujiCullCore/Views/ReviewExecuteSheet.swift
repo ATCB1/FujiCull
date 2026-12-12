@@ -28,7 +28,7 @@ public struct ReviewExecuteSheet: View {
         .padding(22)
         .frame(width: 660)
         .background(CullTheme.surfaceBackground)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(viewModel.appearanceMode.preferredColorScheme)
         .interactiveDismissDisabled(viewModel.isExecutingBatch)
     }
 
@@ -221,6 +221,33 @@ public struct ReviewExecuteSheet: View {
             .foregroundStyle(CullTheme.secondaryText)
         }
 
+        // Post-execution folder automation preview
+        if viewModel.appendPassCounterOnExecute || viewModel.deleteEmptyEditingFolders {
+            let nextPassName = PathMirrorService.incrementingPassSuffix(ofFolderName: plan.shootFolder.lastPathComponent)
+            VStack(alignment: .leading, spacing: 3) {
+                if viewModel.deleteEmptyEditingFolders {
+                    Text("• If no images remain in this editing folder afterward, the empty folder will be moved to macOS Trash.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(CullTheme.secondaryText)
+                }
+                if viewModel.appendPassCounterOnExecute {
+                    Text("• If images remain, this folder will be renamed to \"\(nextPassName)\" (toggleable in Settings).")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(CullTheme.secondaryText)
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(CullTheme.canvasBackground)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                    )
+            )
+        }
+
         Divider().overlay(CullTheme.hairlineBorder)
 
         // Footer Action Buttons
@@ -315,6 +342,26 @@ public struct ReviewExecuteSheet: View {
             if result.skippedCount > 0 {
                 resultMetricRow("Skipped operations", count: result.skippedCount, accent: CullTheme.secondaryText)
             }
+        }
+
+        if let folderNote = result.folderPostActionNote {
+            HStack(spacing: 8) {
+                Image(systemName: result.deletedEmptyShootFolder ? "trash.circle.fill" : "folder.badge.gearshape")
+                    .foregroundStyle(result.deletedEmptyShootFolder ? CullFlag.discard.badgeColor : CullFlag.keepRAW.badgeColor)
+                Text(folderNote)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(CullTheme.primaryText)
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(CullTheme.canvasBackground)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                    )
+            )
         }
 
         if !result.failures.isEmpty {

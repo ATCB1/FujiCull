@@ -19,19 +19,25 @@ public final class SDCardImportViewModel: ObservableObject {
     @Published public var scannedRawFileCount: Int = 0
     @Published public var allScannedItems: [ImportPhotoItem] = []
 
-    // MARK: - Selection & Filtering (Step 1)
+    // MARK: - Step 1: Selection & V3 Scrollable Date-Range Selector
     @Published public var selectedItemIDs: Set<String> = []
-    @Published public var activeDateFilter: String? = nil // nil = All Dates, else "YYYY-MM-DD"
+    @Published public var dateFilterMode: ImportDateFilterMode = .scrollBuckets
+    @Published public var scrollSpanDays: Int
+    @Published public var selectedBucketID: String? = nil // nil = All Dates
+    @Published public var customSingleDate: Date = Date()
+    @Published public var customRangeStart: Date = Date()
+    @Published public var customRangeEnd: Date = Date()
     @Published public var lastClickedItemID: String?
 
-    // MARK: - Grouping State (Step 2)
+    // MARK: - Step 2: Grouping State
     @Published public var step: ImportSheetStep = .selectPhotos
     @Published public var dayCutoffHour: Int
     @Published public var splitIndices: [Int] = []
     @Published public var groupDescriptions: [String] = [""]
+    @Published public var collapsedGroupIndices: Set<Int> = []
     @Published public var appendSuffixOnDifferentConflict: Bool = false
 
-    // MARK: - Execution State (Step 3)
+    // MARK: - Step 3: Execution State
     @Published public var copyProgress: ImportCopyProgress?
     @Published public var importResult: ImportExecutionResult?
 
@@ -40,23 +46,28 @@ public final class SDCardImportViewModel: ObservableObject {
     private let scanner: SDCardScanner
     private let importEngine: SDCardImportEngine
     private let onDayCutoffChanged: (Int) -> Void
+    private let onScrollSpanChanged: (Int) -> Void
 
     private var scanTask: Task<Void, Never>?
 
     public init(
         editingRoot: URL?,
         dayCutoffHour: Int,
+        scrollSpanDays: Int = 3,
         imagePipeline: ImageCachePipeline,
         scanner: SDCardScanner = SDCardScanner(),
         importEngine: SDCardImportEngine = SDCardImportEngine(),
-        onDayCutoffChanged: @escaping (Int) -> Void
+        onDayCutoffChanged: @escaping (Int) -> Void,
+        onScrollSpanChanged: @escaping (Int) -> Void = { _ in }
     ) {
         self.editingRoot = editingRoot
         self.dayCutoffHour = dayCutoffHour
+        self.scrollSpanDays = min(max(scrollSpanDays, 1), 30)
         self.imagePipeline = imagePipeline
         self.scanner = scanner
         self.importEngine = importEngine
         self.onDayCutoffChanged = onDayCutoffChanged
+        self.onScrollSpanChanged = onScrollSpanChanged
 
         refreshDetectedCards()
     }
@@ -90,7 +101,7 @@ public final class SDCardImportViewModel: ObservableObject {
         scannedRawFileCount = 0
         allScannedItems = []
         selectedItemIDs = []
-        activeDateFilter = nil
+        selectedBucketID = nil
         step = .selectPhotos
         importResult = nil
         copyProgress = nil
@@ -104,9 +115,14 @@ public final class SDCardImportViewModel: ObservableObject {
             }
             guard !Task.isCancelled, let self else { return }
             self.allScannedItems = scanned
-            // Default to all scanned photos selected for fast 1-click full-card imports
             self.selectedItemIDs = Set(scanned.map(\.id))
             self.isScanning = false
+
+            if let first = scanned.first, let last = scanned.last {
+                self.customSingleDate = last.captureDate
+                self.customRangeStart = first.captureDate
+                self.customRangeEnd = last.captureDate
+            }
             self.rebuildDefaultGroupsFromSelection()
         }
     }
@@ -116,7 +132,7 @@ public final class SDCardImportViewModel: ObservableObject {
         isScanning = false
     }
 
-    // MARK: - Step 1 Selection & Date Filtering
+    // MARK: - Step 1: Scrollable Date-Range Buckets, Single Date & Custom Range Filtering
 
     public var availableShootingDays: [String] {
         var seen: Set<String> = []
@@ -128,13 +144,92 @@ public final class SDCardImportViewModel: ObservableObject {
                 ordered.append(day)
             }
         }
-        return ordered
+        return ordered.sorted()
+    }
+
+    public var scrollBuckets: [ImportDateBucket] {
+        ImportGroupingEngine.buildScrollDateBuckets(
+            for: allScannedItems,
+            cutoffHour: dayCutoffHour,
+            spanDays: scrollSpanDays
+        )
+    }
+
+    public func updateScrollSpanDays(_ days: Int) {
+        let clamped = min(max(days, 1), 30)
+        scrollSpanDays = clamped
+        onScrollSpanChanged(clamped)
+        // Reset bucket selection if old ID no longer matches new span
+        if let selectedBucketID, !scrollBuckets.contains(where: { $0.id == selectedBucketID }) {
+            self.selectedBucketID = nil
+        }
+    }
+
+    /// Steps through `"All"` → bucket 0 → bucket 1 → … cleanly using prev/next buttons or scroll wheel.
+    public func stepScrollBucket(delta: Int) {
+        let buckets = scrollBuckets
+        guard !buckets.isEmpty else { return }
+        if let currentID = selectedBucketID,
+           let idx = buckets.firstIndex(where: { $0.id == currentID }) {
+            let nextIdx = idx + delta
+            if nextIdx < 0 {
+                selectedBucketID = nil
+            } else if nextIdx < buckets.count {
+                selectedBucketID = buckets[nextIdx].id
+            }
+        } else {
+            if delta > 0 {
+                selectedBucketID = buckets.first?.id
+            } else if delta < 0 {
+                selectedBucketID = buckets.last?.id
+            }
+        }
+    }
+
+    /// Steps the Single Date picker to the previous or next shooting day that actually contains photos.
+    public func stepSingleShootingDay(delta: Int) {
+        let days = availableShootingDays
+        guard !days.isEmpty else { return }
+        let currentKey = ImportGroupingEngine.shootingDayString(for: customSingleDate, cutoffHour: 0)
+
+        let targetKey: String
+        if delta > 0 {
+            targetKey = days.first(where: { $0 > currentKey }) ?? days.last!
+        } else {
+            targetKey = days.last(where: { $0 < currentKey }) ?? days.first!
+        }
+        if let targetDate = ImportGroupingEngine.date(fromDayKey: targetKey) {
+            customSingleDate = targetDate
+        }
     }
 
     public var filteredStep1Items: [ImportPhotoItem] {
-        guard let activeDateFilter else { return allScannedItems }
-        return allScannedItems.filter {
-            ImportGroupingEngine.shootingDayString(for: $0.captureDate, cutoffHour: dayCutoffHour) == activeDateFilter
+        switch dateFilterMode {
+        case .scrollBuckets:
+            guard let selectedBucketID,
+                  let bucket = scrollBuckets.first(where: { $0.id == selectedBucketID }) else {
+                return allScannedItems
+            }
+            return allScannedItems.filter { item in
+                let dayKey = ImportGroupingEngine.shootingDayString(for: item.captureDate, cutoffHour: dayCutoffHour)
+                return bucket.contains(dayKey: dayKey)
+            }
+
+        case .singleDate:
+            let targetKey = ImportGroupingEngine.shootingDayString(for: customSingleDate, cutoffHour: 0)
+            return allScannedItems.filter { item in
+                ImportGroupingEngine.shootingDayString(for: item.captureDate, cutoffHour: dayCutoffHour) == targetKey
+            }
+
+        case .customRange:
+            let lo = min(customRangeStart, customRangeEnd)
+            let hi = max(customRangeStart, customRangeEnd)
+            let startKey = ImportGroupingEngine.shootingDayString(for: lo, cutoffHour: 0)
+            let endKey = ImportGroupingEngine.shootingDayString(for: hi, cutoffHour: 0)
+            return allScannedItems.filter { item in
+                let key = ImportGroupingEngine.shootingDayString(for: item.captureDate, cutoffHour: dayCutoffHour)
+                return key >= startKey && key <= endKey
+            }
         }
     }
 
@@ -162,6 +257,10 @@ public final class SDCardImportViewModel: ObservableObject {
         }
     }
 
+    public func selectOnlyVisible() {
+        selectedItemIDs = Set(filteredStep1Items.map(\.id))
+    }
+
     public func handleItemClick(_ item: ImportPhotoItem, isShiftHeld: Bool, isCommandHeld: Bool) {
         let visible = filteredStep1Items
         if isShiftHeld,
@@ -178,8 +277,7 @@ public final class SDCardImportViewModel: ObservableObject {
                     selectedItemIDs.remove(visible[idx].id)
                 }
             }
-        } else if isCommandHeld || true {
-            // Simple click toggles selection cleanly in the import staging picker
+        } else {
             if selectedItemIDs.contains(item.id) {
                 selectedItemIDs.remove(item.id)
             } else {
@@ -189,7 +287,7 @@ public final class SDCardImportViewModel: ObservableObject {
         lastClickedItemID = item.id
     }
 
-    // MARK: - Step 2 Grouping, Splitting, Merging & Draggable Separators
+    // MARK: - Step 2: Grouping, Collapsing, Splitting, Merging & Draggable Separators
 
     public func proceedToGrouping() {
         guard !selectedItemIDs.isEmpty else { return }
@@ -201,8 +299,8 @@ public final class SDCardImportViewModel: ObservableObject {
         let clamped = min(max(hour, 0), 12)
         dayCutoffHour = clamped
         onDayCutoffChanged(clamped)
-        if activeDateFilter != nil && !availableShootingDays.contains(activeDateFilter!) {
-            activeDateFilter = nil
+        if let selectedBucketID, !scrollBuckets.contains(where: { $0.id == selectedBucketID }) {
+            self.selectedBucketID = nil
         }
         rebuildDefaultGroupsFromSelection()
     }
@@ -212,6 +310,7 @@ public final class SDCardImportViewModel: ObservableObject {
         let defaults = ImportGroupingEngine.defaultSplitIndices(for: selected, cutoffHour: dayCutoffHour)
         splitIndices = defaults
         groupDescriptions = Array(repeating: "", count: defaults.count + 1)
+        collapsedGroupIndices.removeAll()
     }
 
     public var currentGroups: [ImportGroupSection] {
@@ -223,6 +322,22 @@ public final class SDCardImportViewModel: ObservableObject {
         )
     }
 
+    public func toggleGroupCollapsed(_ groupIndex: Int) {
+        if collapsedGroupIndices.contains(groupIndex) {
+            collapsedGroupIndices.remove(groupIndex)
+        } else {
+            collapsedGroupIndices.insert(groupIndex)
+        }
+    }
+
+    public func collapseAllGroups() {
+        collapsedGroupIndices = Set(currentGroups.map(\.groupIndex))
+    }
+
+    public func expandAllGroups() {
+        collapsedGroupIndices.removeAll()
+    }
+
     public func setDescription(_ text: String, forGroupIndex groupIndex: Int) {
         while groupDescriptions.count <= groupIndex {
             groupDescriptions.append("")
@@ -230,7 +345,6 @@ public final class SDCardImportViewModel: ObservableObject {
         groupDescriptions[groupIndex] = text
     }
 
-    /// Splits a group right before `globalItemIndex` (works both mid-row and at row boundaries!).
     public func splitBefore(globalItemIndex: Int) {
         let total = selectedItemsChronological.count
         guard globalItemIndex > 0, globalItemIndex < total else { return }
@@ -238,12 +352,11 @@ public final class SDCardImportViewModel: ObservableObject {
 
         let insertPos = splitIndices.firstIndex(where: { $0 > globalItemIndex }) ?? splitIndices.count
         splitIndices.insert(globalItemIndex, at: insertPos)
-        // New lower group gets an empty custom description; upper group preserves its description
         let descPos = min(insertPos + 1, groupDescriptions.count)
         groupDescriptions.insert("", at: descPos)
+        collapsedGroupIndices.removeAll()
     }
 
-    /// Merges the group below `separatorIndex` into the group above it.
     public func mergeSeparator(at separatorIndex: Int) {
         guard splitIndices.indices.contains(separatorIndex) else { return }
         splitIndices.remove(at: separatorIndex)
@@ -258,10 +371,9 @@ public final class SDCardImportViewModel: ObservableObject {
                 groupDescriptions[upperIdx] = lowerDesc
             }
         }
+        collapsedGroupIndices.removeAll()
     }
 
-    /// Moves separator `separatorIndex` to a new global photo index, clamping safely between neighboring
-    /// separators so every group retains at least 1 photo.
     public func moveSeparator(at separatorIndex: Int, toGlobalIndex proposedIndex: Int) {
         guard splitIndices.indices.contains(separatorIndex) else { return }
         let total = selectedItemsChronological.count
@@ -280,7 +392,7 @@ public final class SDCardImportViewModel: ObservableObject {
         moveSeparator(at: separatorIndex, toGlobalIndex: splitIndices[separatorIndex] + delta)
     }
 
-    // MARK: - Step 3 Safe Copy-Only Execution
+    // MARK: - Step 3: Safe Copy-Only Execution
 
     public func startCopyImport() {
         guard let editingRoot else { return }

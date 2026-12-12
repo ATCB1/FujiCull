@@ -1,7 +1,11 @@
 import SwiftUI
 
 public struct ShortcutsPopoverView: View {
-    public init() {}
+    public let appearanceMode: AppAppearanceMode
+
+    public init(appearanceMode: AppAppearanceMode = .dark) {
+        self.appearanceMode = appearanceMode
+    }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -38,14 +42,16 @@ public struct ShortcutsPopoverView: View {
                 ("+ / -", "Zoom in / out"),
                 ("Pinch / ⌥+Scroll", "Smooth zoom toward cursor"),
                 ("Click-Drag / Scroll", "Pan when zoomed in"),
+                ("⌘L", "Switch between Culling & Final Photo Library"),
+                ("Esc", "Close Lightbox in Final Photo Library"),
                 ("⌘I", "Import from SD Card / Folder"),
-                ("⌘O / ⌘,", "Open shoot folder / Settings & Cache")
+                ("⌘O / ⌘,", "Open shoot folder / Settings & Preferences")
             ])
         }
         .padding(16)
-        .frame(width: 360)
+        .frame(width: 370)
         .background(CullTheme.surfaceBackground)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(appearanceMode.preferredColorScheme)
     }
 
     private func shortcutSection(_ title: String, items: [(String, String)]) -> some View {

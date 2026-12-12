@@ -5,23 +5,27 @@ import SwiftUI
 /// Full SD Card / Folder Importer sheet with:
 /// - Auto-detected removable DCIM volumes + manual folder picker
 /// - Photo-only recursive scan (all video files ignored)
-/// - Click / Shift+Click / date-filter selection
+/// - V3 Scrollable Discrete Date-Range Selector (customizable 1–30 day buckets), Single Date picker, and Custom Date Range picker
 /// - Late-night day-cutoff chronological grouping
-/// - Interactive Sectioned Gallery with draggable horizontal separators, inline mid-row "Split here"
-///   affordances, "Merge with above", custom descriptions, and live `EDITING/<folderName>` preview
+/// - Interactive Sectioned Gallery with collapsible groups, draggable horizontal separators, inline mid-row "Split here",
+///   "Merge with above", custom descriptions, and live `EDITING/<folderName>` previews
 /// - Safe copy-only import execution with identical-file deduplication and post-import folder launcher.
 public struct SDCardImportSheet: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var importVM: SDCardImportViewModel
 
+    public let appearanceMode: AppAppearanceMode
     public let onOpenImportedFolder: (URL) -> Void
     public let onConfigureEditingRoot: () -> Void
 
     public init(
         editingRoot: URL?,
         dayCutoffHour: Int,
+        scrollSpanDays: Int,
+        appearanceMode: AppAppearanceMode,
         imagePipeline: ImageCachePipeline,
         onDayCutoffChanged: @escaping (Int) -> Void,
+        onScrollSpanChanged: @escaping (Int) -> Void,
         onOpenImportedFolder: @escaping (URL) -> Void,
         onConfigureEditingRoot: @escaping () -> Void
     ) {
@@ -29,10 +33,13 @@ public struct SDCardImportSheet: View {
             wrappedValue: SDCardImportViewModel(
                 editingRoot: editingRoot,
                 dayCutoffHour: dayCutoffHour,
+                scrollSpanDays: scrollSpanDays,
                 imagePipeline: imagePipeline,
-                onDayCutoffChanged: onDayCutoffChanged
+                onDayCutoffChanged: onDayCutoffChanged,
+                onScrollSpanChanged: onScrollSpanChanged
             )
         )
+        self.appearanceMode = appearanceMode
         self.onOpenImportedFolder = onOpenImportedFolder
         self.onConfigureEditingRoot = onConfigureEditingRoot
     }
@@ -59,9 +66,9 @@ public struct SDCardImportSheet: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 980, height: 700)
+        .frame(width: 1000, height: 720)
         .background(CullTheme.surfaceBackground)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(appearanceMode.preferredColorScheme)
         .interactiveDismissDisabled(importVM.step == .importing)
     }
 
@@ -84,7 +91,6 @@ public struct SDCardImportSheet: View {
 
             Spacer()
 
-            // Step breadcrumb pill
             if importVM.step == .selectPhotos || importVM.step == .organizeGroups {
                 HStack(spacing: 4) {
                     stepChip("1. Select Photos", active: importVM.step == .selectPhotos) {
@@ -135,7 +141,7 @@ public struct SDCardImportSheet: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Step 1: Source Detection & Photo Selection
+    // MARK: - Step 1: Source Detection & Scrollable Date-Range Selector
 
     private var step1SelectPhotosView: some View {
         VStack(spacing: 0) {
@@ -200,34 +206,14 @@ public struct SDCardImportSheet: View {
                 .controlSize(.small)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.vertical, 9)
             .background(CullTheme.canvasBackground)
 
             Rectangle().fill(CullTheme.hairlineBorder).frame(height: 1)
 
-            // Date filter & selection controls bar (shown once scanned)
+            // V3 Compact Date Selector (Scroll Ranges / Single Date / Custom Date Range)
             if !importVM.allScannedItems.isEmpty {
-                HStack(spacing: 8) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 4) {
-                            dateFilterPill(label: "All Dates (\(importVM.allScannedItems.count))", day: nil)
-                            ForEach(importVM.availableShootingDays, id: \.self) { day in
-                                dateFilterPill(label: day, day: day)
-                            }
-                        }
-                    }
-
-                    Spacer(minLength: 8)
-
-                    Button("Select All") { importVM.selectAllVisible() }
-                        .controlSize(.small)
-                    Button("Deselect All") { importVM.deselectAllVisible() }
-                        .controlSize(.small)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 7)
-                .background(CullTheme.surfaceBackground)
-
+                dateRangeSelectorPanel
                 Rectangle().fill(CullTheme.hairlineBorder).frame(height: 1)
             }
 
@@ -275,6 +261,22 @@ public struct SDCardImportSheet: View {
                     Text("Checked: \(importVM.selectedSourceURL?.path ?? "")")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(CullTheme.secondaryText)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(CullTheme.canvasBackground)
+            } else if importVM.filteredStep1Items.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "calendar.badge.exclamationmark")
+                        .font(.system(size: 30, weight: .ultraLight))
+                        .foregroundStyle(CullTheme.mutedText)
+                    Text("No Photos on Selected Date / Range")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(CullTheme.primaryText)
+                    Button("Show All Scanned Photos") {
+                        importVM.dateFilterMode = .scrollBuckets
+                        importVM.selectedBucketID = nil
+                    }
+                    .controlSize(.small)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(CullTheme.canvasBackground)
@@ -332,37 +334,245 @@ public struct SDCardImportSheet: View {
         }
     }
 
-    private func dateFilterPill(label: String, day: String?) -> some View {
-        let isSelected = importVM.activeDateFilter == day
-        return Button {
-            importVM.activeDateFilter = day
-        } label: {
-            Text(label)
-                .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium, design: day == nil ? .default : .monospaced))
-                .foregroundStyle(isSelected ? CullTheme.primaryText : CullTheme.secondaryText)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(isSelected ? CullTheme.controlActive : CullTheme.canvasBackground)
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .stroke(isSelected ? CullTheme.strongBorder : CullTheme.hairlineBorder, lineWidth: 1)
+    // MARK: - V3 Scrollable Date-Range Selector Panel
+
+    private var dateRangeSelectorPanel: some View {
+        VStack(spacing: 8) {
+            // Row 1: Mode switcher + Mode-specific date controls + Bulk selection actions
+            HStack(spacing: 10) {
+                Picker("Filter Mode", selection: $importVM.dateFilterMode) {
+                    ForEach(ImportDateFilterMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 280)
+
+                if importVM.dateFilterMode == .scrollBuckets {
+                    HStack(spacing: 6) {
+                        Text("Step Span:")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(CullTheme.secondaryText)
+
+                        // Quick presets + custom 1–30 day stepper
+                        ForEach([1, 3, 7, 14], id: \.self) { days in
+                            Button("\(days)d") {
+                                importVM.updateScrollSpanDays(days)
+                            }
+                            .font(.system(size: 10.5, weight: importVM.scrollSpanDays == days ? .semibold : .regular, design: .monospaced))
+                            .foregroundStyle(importVM.scrollSpanDays == days ? CullTheme.primaryText : CullTheme.secondaryText)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(importVM.scrollSpanDays == days ? CullTheme.controlActive : CullTheme.canvasBackground)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                                    )
+                            )
+                            .buttonStyle(.plain)
+                        }
+
+                        Stepper(
+                            value: Binding(
+                                get: { importVM.scrollSpanDays },
+                                set: { importVM.updateScrollSpanDays($0) }
+                            ),
+                            in: 1...30
+                        ) {
+                            Text("\(importVM.scrollSpanDays) day\(importVM.scrollSpanDays == 1 ? "" : "s")")
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(CullTheme.primaryText)
+                                .frame(minWidth: 50, alignment: .trailing)
+                        }
+                        .controlSize(.small)
+                    }
+                } else if importVM.dateFilterMode == .singleDate {
+                    HStack(spacing: 6) {
+                        Button {
+                            importVM.stepSingleShootingDay(delta: -1)
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .frame(width: 22, height: 22)
+                                .background(RoundedRectangle(cornerRadius: 4).fill(CullTheme.elevatedSurface))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Previous shooting day with photos")
+
+                        DatePicker(
+                            "Date",
+                            selection: $importVM.customSingleDate,
+                            displayedComponents: .date
                         )
-                )
+                        .labelsHidden()
+                        .datePickerStyle(.compact)
+
+                        Button {
+                            importVM.stepSingleShootingDay(delta: 1)
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .frame(width: 22, height: 22)
+                                .background(RoundedRectangle(cornerRadius: 4).fill(CullTheme.elevatedSurface))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Next shooting day with photos")
+                    }
+                } else if importVM.dateFilterMode == .customRange {
+                    HStack(spacing: 6) {
+                        DatePicker("From", selection: $importVM.customRangeStart, displayedComponents: .date)
+                            .labelsHidden()
+                            .datePickerStyle(.compact)
+                        Text("to")
+                            .font(.system(size: 11))
+                            .foregroundStyle(CullTheme.mutedText)
+                        DatePicker("To", selection: $importVM.customRangeEnd, displayedComponents: .date)
+                            .labelsHidden()
+                            .datePickerStyle(.compact)
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                // Selection helpers for the currently filtered date window
+                HStack(spacing: 6) {
+                    Text("\(importVM.filteredStep1Items.count) shown")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(CullTheme.secondaryText)
+
+                    Button("Select Shown") { importVM.selectAllVisible() }
+                        .controlSize(.small)
+                    Button("Only Shown") { importVM.selectOnlyVisible() }
+                        .controlSize(.small)
+                        .help("Select ONLY the photos in this date window and deselect others")
+                    Button("Deselect Shown") { importVM.deselectAllVisible() }
+                        .controlSize(.small)
+                }
+            }
+
+            // Row 2 (in Scroll Ranges mode): Discrete Scrollable N-Day Range Scroller Carousel
+            if importVM.dateFilterMode == .scrollBuckets {
+                let buckets = importVM.scrollBuckets
+                HStack(spacing: 6) {
+                    Button {
+                        importVM.stepScrollBucket(delta: -1)
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(CullTheme.secondaryText)
+                            .frame(width: 24, height: 42)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(CullTheme.elevatedSurface)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Previous \(importVM.scrollSpanDays)-day window")
+
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: true) {
+                            LazyHStack(spacing: 6) {
+                                // "All Dates" anchor card
+                                bucketCard(
+                                    title: "All Dates",
+                                    subtitle: "\(importVM.allScannedItems.count) shots · \(importVM.availableShootingDays.count)d",
+                                    isSelected: importVM.selectedBucketID == nil
+                                ) {
+                                    importVM.selectedBucketID = nil
+                                }
+                                .id("ALL_DATES")
+
+                                ForEach(buckets) { bucket in
+                                    bucketCard(
+                                        title: bucket.displayLabel,
+                                        subtitle: "\(bucket.itemCount) shot\(bucket.itemCount == 1 ? "" : "s") · \(bucket.yearLabel)",
+                                        isSelected: importVM.selectedBucketID == bucket.id
+                                    ) {
+                                        importVM.selectedBucketID = bucket.id
+                                    }
+                                    .id(bucket.id)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .frame(height: 46)
+                        .onChange(of: importVM.selectedBucketID) { _, newID in
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                proxy.scrollTo(newID ?? "ALL_DATES", anchor: .center)
+                            }
+                        }
+                    }
+
+                    Button {
+                        importVM.stepScrollBucket(delta: 1)
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(CullTheme.secondaryText)
+                            .frame(width: 24, height: 42)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(CullTheme.elevatedSurface)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Next \(importVM.scrollSpanDays)-day window")
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(CullTheme.surfaceBackground)
+    }
+
+    private func bucketCard(
+        title: String,
+        subtitle: String,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? CullTheme.primaryText : CullTheme.secondaryText)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(isSelected ? CullTheme.secondaryText : CullTheme.mutedText)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 11)
+            .frame(height: 40)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isSelected ? CullTheme.controlActive : CullTheme.canvasBackground)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(isSelected ? CullTheme.strongBorder : CullTheme.hairlineBorder, lineWidth: isSelected ? 1.5 : 1)
+                    )
+            )
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - Step 2: Sectioned Gallery with Draggable Separators & Custom Folder Naming
+    // MARK: - Step 2: Sectioned Gallery with Collapsible Groups, Draggable Separators & Custom Folder Naming
 
     private var step2OrganizeGroupsView: some View {
         let groups = importVM.currentGroups
         let columnsPerRow = 5
 
         return VStack(spacing: 0) {
-            // Controls strip: Cutoff hour + Reset + Conflict option
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Button("← Back to Selection") {
                     importVM.step = .selectPhotos
                 }
@@ -386,7 +596,7 @@ public struct SDCardImportSheet: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 104)
+                    .frame(width: 100)
                 }
                 .help("Shots taken past midnight before this hour stay grouped with the previous night's shoot")
 
@@ -394,6 +604,17 @@ public struct SDCardImportSheet: View {
                     importVM.rebuildDefaultGroupsFromSelection()
                 }
                 .controlSize(.small)
+
+                if groups.count > 1 {
+                    Button(importVM.collapsedGroupIndices.isEmpty ? "Collapse All" : "Expand All") {
+                        if importVM.collapsedGroupIndices.isEmpty {
+                            importVM.collapseAllGroups()
+                        } else {
+                            importVM.expandAllGroups()
+                        }
+                    }
+                    .controlSize(.small)
+                }
 
                 Spacer()
 
@@ -411,7 +632,6 @@ public struct SDCardImportSheet: View {
 
             Rectangle().fill(CullTheme.hairlineBorder).frame(height: 1)
 
-            // Missing Editing Root warning
             if importVM.editingRoot == nil {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -431,7 +651,6 @@ public struct SDCardImportSheet: View {
                 .background(CullFlag.keepBoth.badgeColor.opacity(0.14))
             }
 
-            // Sectioned Chronological Gallery
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(groups) { group in
@@ -439,6 +658,7 @@ public struct SDCardImportSheet: View {
                             group: group,
                             editingRoot: importVM.editingRoot,
                             columnsPerRow: columnsPerRow,
+                            isCollapsed: importVM.collapsedGroupIndices.contains(group.groupIndex),
                             imagePipeline: importVM.imagePipeline,
                             descriptionBinding: Binding(
                                 get: {
@@ -448,12 +668,14 @@ public struct SDCardImportSheet: View {
                                 },
                                 set: { importVM.setDescription($0, forGroupIndex: group.groupIndex) }
                             ),
+                            onToggleCollapse: {
+                                importVM.toggleGroupCollapsed(group.groupIndex)
+                            },
                             onSplitBeforeGlobalIndex: { globalIdx in
                                 importVM.splitBefore(globalItemIndex: globalIdx)
                             }
                         )
 
-                        // Interactive Draggable Horizontal Separator Bar between adjacent groups
                         if group.groupIndex < groups.count - 1 {
                             DraggableGroupSeparatorBar(
                                 separatorIndex: group.groupIndex,
@@ -478,7 +700,6 @@ public struct SDCardImportSheet: View {
 
             Rectangle().fill(CullTheme.hairlineBorder).frame(height: 1)
 
-            // Footer
             HStack {
                 Text("Drag any divider bar up/down across rows, hover between thumbnails to split mid-row, or click Merge with above.")
                     .font(.system(size: 10.5))
@@ -689,7 +910,7 @@ private struct ImportSelectableTile: View {
                         Spacer()
                         Text(item.pairType.badgeLabel)
                             .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(CullTheme.primaryText)
+                            .foregroundStyle(Color.white)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1.5)
                             .background(RoundedRectangle(cornerRadius: 3).fill(Color(white: 0.10, opacity: 0.80)))
@@ -745,8 +966,10 @@ private struct ImportGroupSectionCard: View {
     let group: ImportGroupSection
     let editingRoot: URL?
     let columnsPerRow: Int
+    let isCollapsed: Bool
     let imagePipeline: ImageCachePipeline
     @Binding var descriptionBinding: String
+    let onToggleCollapse: () -> Void
     let onSplitBeforeGlobalIndex: (Int) -> Void
 
     private var chunkedRows: [[(globalIndex: Int, item: ImportPhotoItem)]] {
@@ -762,10 +985,18 @@ private struct ImportGroupSectionCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Group Header with Date/Range, Count, Inline Custom Description, and Live Folder Name Preview
+        VStack(alignment: .leading, spacing: isCollapsed ? 0 : 10) {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Button(action: onToggleCollapse) {
+                        Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(CullTheme.secondaryText)
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .help(isCollapsed ? "Expand group thumbnails" : "Collapse group thumbnails")
+
                     Text(group.dateRangeLabel)
                         .font(.system(size: 13, weight: .semibold, design: .monospaced))
                         .foregroundStyle(CullTheme.primaryText)
@@ -795,6 +1026,7 @@ private struct ImportGroupSectionCard: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
+                .padding(.leading, 26)
             }
             .padding(10)
             .background(
@@ -806,32 +1038,31 @@ private struct ImportGroupSectionCard: View {
                     )
             )
 
-            // Rows of thumbnails with inline mid-row & inter-row "Split here" affordances
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(Array(chunkedRows.enumerated()), id: \.offset) { _, row in
-                    HStack(spacing: 0) {
-                        ForEach(row, id: \.item.id) { entry in
-                            // Inline "Split here" slot before every item after the group's first item
-                            if entry.globalIndex > group.startIndex {
-                                InlineSplitAffordance(
-                                    onSplit: { onSplitBeforeGlobalIndex(entry.globalIndex) }
+            if !isCollapsed {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(chunkedRows.enumerated()), id: \.offset) { _, row in
+                        HStack(spacing: 0) {
+                            ForEach(row, id: \.item.id) { entry in
+                                if entry.globalIndex > group.startIndex {
+                                    InlineSplitAffordance(
+                                        onSplit: { onSplitBeforeGlobalIndex(entry.globalIndex) }
+                                    )
+                                } else {
+                                    Color.clear.frame(width: 6)
+                                }
+
+                                ImportGroupThumbnailCell(
+                                    item: entry.item,
+                                    imagePipeline: imagePipeline
                                 )
-                            } else {
-                                Color.clear.frame(width: 6)
+                                .frame(maxWidth: .infinity)
                             }
 
-                            ImportGroupThumbnailCell(
-                                item: entry.item,
-                                imagePipeline: imagePipeline
-                            )
-                            .frame(maxWidth: .infinity)
-                        }
-
-                        // Pad partial final row so thumbnail sizes stay consistent across rows
-                        if row.count < columnsPerRow {
-                            ForEach(0..<(columnsPerRow - row.count), id: \.self) { _ in
-                                Color.clear.frame(width: 14)
-                                Color.clear.frame(maxWidth: .infinity)
+                            if row.count < columnsPerRow {
+                                ForEach(0..<(columnsPerRow - row.count), id: \.self) { _ in
+                                    Color.clear.frame(width: 14)
+                                    Color.clear.frame(maxWidth: .infinity)
+                                }
                             }
                         }
                     }
@@ -841,7 +1072,7 @@ private struct ImportGroupSectionCard: View {
         .padding(10)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color(white: 0.135))
+                .fill(CullTheme.elevatedSurface.opacity(0.45))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .stroke(CullTheme.hairlineBorder, lineWidth: 1)
@@ -850,7 +1081,6 @@ private struct ImportGroupSectionCard: View {
     }
 }
 
-/// Interactive hoverable split affordance placed between every two adjacent thumbnails (even mid-row).
 private struct InlineSplitAffordance: View {
     let onSplit: () -> Void
     @ViewState private var isHovering = false
@@ -913,7 +1143,7 @@ private struct ImportGroupThumbnailCell: View {
                     HStack {
                         Text(item.pairType.badgeLabel)
                             .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(CullTheme.primaryText)
+                            .foregroundStyle(Color.white)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
                             .background(RoundedRectangle(cornerRadius: 3).fill(Color(white: 0.10, opacity: 0.80)))
@@ -960,9 +1190,6 @@ private struct ImportGroupThumbnailCell: View {
     }
 }
 
-/// Interactive horizontal divider bar between adjacent import groups.
-/// Drag vertically across rows (or use fine-nudge arrows) to move photos between the upper and lower group,
-/// or click "Merge with above" to combine both groups into one.
 private struct DraggableGroupSeparatorBar: View {
     let separatorIndex: Int
     let currentSplitIndex: Int
@@ -979,12 +1206,10 @@ private struct DraggableGroupSeparatorBar: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            // Left hairline
             Rectangle()
                 .fill(isHovering || dragStartSplit != nil ? CullFlag.keepBoth.badgeColor : CullTheme.strongBorder)
                 .frame(height: isHovering || dragStartSplit != nil ? 2 : 1)
 
-            // Draggable grip handle pill
             HStack(spacing: 6) {
                 Image(systemName: "line.3.horizontal")
                     .font(.system(size: 10, weight: .semibold))
@@ -1018,8 +1243,6 @@ private struct DraggableGroupSeparatorBar: View {
                             dragStartSplit = currentSplitIndex
                         }
                         guard let start = dragStartSplit else { return }
-                        // Dragging UP (< 0) pulls rows from upper group into lower group;
-                        // Dragging DOWN (> 0) pulls rows from lower group into upper group.
                         let rowShift = Int(round(value.translation.height / estimatedRowHeight))
                         let fineShift = rowShift * columnsPerRow
                         dragDeltaItems = fineShift
@@ -1032,7 +1255,6 @@ private struct DraggableGroupSeparatorBar: View {
             )
             .help("Drag up or down across rows to shift the boundary between these two groups")
 
-            // Quick single-photo fine nudge buttons
             HStack(spacing: 2) {
                 Button {
                     onNudge(-1)
@@ -1057,7 +1279,6 @@ private struct DraggableGroupSeparatorBar: View {
                 .help("Move first photo of lower group into upper group")
             }
 
-            // Merge with above button
             Button(action: onMergeWithAbove) {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.up.and.down.and.sparkles")
@@ -1080,7 +1301,6 @@ private struct DraggableGroupSeparatorBar: View {
             .buttonStyle(.plain)
             .help("Combine this group with the group directly above")
 
-            // Right hairline
             Rectangle()
                 .fill(isHovering || dragStartSplit != nil ? CullFlag.keepBoth.badgeColor : CullTheme.strongBorder)
                 .frame(height: isHovering || dragStartSplit != nil ? 2 : 1)

@@ -47,6 +47,19 @@ public final class CullingViewModel: ObservableObject {
     @Published public var burstThresholdSeconds: Double = 1.5
     @Published public var importDayCutoffHour: Int = 4
 
+    // MARK: - V3 Appearance, Workflow Settings & Final Photo Library
+    @Published public var appearanceMode: AppAppearanceMode = .dark
+    @Published public var appendPassCounterOnExecute: Bool = true
+    @Published public var deleteEmptyEditingFolders: Bool = true
+    @Published public var preserveZoomAcrossBursts: Bool = true
+    @Published public var showHUDNotifications: Bool = true
+    @Published public var defaultLaunchView: DefaultLaunchView = .split
+    @Published public var defaultSplitOrientation: SplitOrientation = .horizontal
+    @Published public var miscMaxFileSizeMB: Double = 4.0
+    @Published public var previewCacheMaxGB: Int = 2
+    @Published public var importScrollSpanDays: Int = 3
+    @Published public var isLibraryMode: Bool = false
+
     // MARK: - Phase 2: Gallery View & Burst Grouping
     @Published public var isGalleryMode: Bool = false
     @Published public var burstGroups: [BurstGroup] = []
@@ -90,6 +103,7 @@ public final class CullingViewModel: ObservableObject {
     public let burstDetector: BurstDetector
     public let statePersistence: CullStatePersistence
     public let executionEngine: BatchExecutionEngine
+    public let libraryViewModel: FinalLibraryViewModel
 
     private var rawProxyLoadTask: Task<Void, Never>?
     private var jpegProxyLoadTask: Task<Void, Never>?
@@ -118,6 +132,40 @@ public final class CullingViewModel: ObservableObject {
         self.burstDetector = burstDetector
         self.statePersistence = statePersistence
         self.executionEngine = executionEngine
+        self.libraryViewModel = FinalLibraryViewModel(
+            imagePipeline: imagePipeline,
+            metadataParser: metadataParser
+        )
+
+        self.appearanceMode = bookmarkStore.appearanceMode
+        self.appendPassCounterOnExecute = bookmarkStore.appendPassCounterOnExecute
+        self.deleteEmptyEditingFolders = bookmarkStore.deleteEmptyEditingFolders
+        self.preserveZoomAcrossBursts = bookmarkStore.preserveZoomAcrossBursts
+        self.showHUDNotifications = bookmarkStore.showHUDNotifications
+        self.defaultLaunchView = bookmarkStore.defaultLaunchView
+        self.defaultSplitOrientation = bookmarkStore.defaultSplitOrientation
+        self.miscMaxFileSizeMB = bookmarkStore.miscMaxFileSizeMB
+        self.previewCacheMaxGB = bookmarkStore.previewCacheMaxGB
+        self.importScrollSpanDays = bookmarkStore.importScrollSpanDays
+
+        switch bookmarkStore.defaultLaunchView {
+        case .split:
+            self.viewerMode = .split
+            self.isGalleryMode = false
+        case .wipe:
+            self.viewerMode = .wipe
+            self.isGalleryMode = false
+        case .rawOnly:
+            self.viewerMode = .rawOnly
+            self.isGalleryMode = false
+        case .jpegOnly:
+            self.viewerMode = .jpegOnly
+            self.isGalleryMode = false
+        case .gallery:
+            self.viewerMode = .split
+            self.isGalleryMode = true
+        }
+        self.splitOrientation = bookmarkStore.defaultSplitOrientation
 
         self.isMirrorZoomPanEnabled = bookmarkStore.mirrorZoomPan
         self.autoAdvanceOnFlag = bookmarkStore.autoAdvanceOnFlag
@@ -254,9 +302,98 @@ public final class CullingViewModel: ObservableObject {
     }
 
     public func setCanvasBackgroundLuminance(_ value: Double) {
-        let clamped = min(max(value, 0.0), 128.0 / 255.0)
+        let clamped = min(max(value, 0.0), 1.0)
         canvasBackgroundLuminance = clamped
         bookmarkStore.canvasBackgroundLuminance = clamped
+    }
+
+    public func setAppearanceMode(_ mode: AppAppearanceMode) {
+        let previousDefault = CullTheme.defaultCanvasLuminance(for: appearanceMode)
+        let wasAtPreviousDefault = abs(canvasBackgroundLuminance - previousDefault) < 0.03
+        appearanceMode = mode
+        bookmarkStore.appearanceMode = mode
+        if wasAtPreviousDefault {
+            setCanvasBackgroundLuminance(CullTheme.defaultCanvasLuminance(for: mode))
+        }
+        applyAppearanceToWindows()
+    }
+
+    public func applyAppearanceToWindows() {
+        let appearance = appearanceMode.nsAppearance
+        NSApp?.appearance = appearance
+        for window in NSApp?.windows ?? [] {
+            window.appearance = appearance
+            window.backgroundColor = CullTheme.nsCanvasBackground
+        }
+    }
+
+    public func setAppendPassCounterOnExecute(_ enabled: Bool) {
+        appendPassCounterOnExecute = enabled
+        bookmarkStore.appendPassCounterOnExecute = enabled
+    }
+
+    public func setDeleteEmptyEditingFolders(_ enabled: Bool) {
+        deleteEmptyEditingFolders = enabled
+        bookmarkStore.deleteEmptyEditingFolders = enabled
+    }
+
+    public func setPreserveZoomAcrossBursts(_ enabled: Bool) {
+        preserveZoomAcrossBursts = enabled
+        bookmarkStore.preserveZoomAcrossBursts = enabled
+    }
+
+    public func setShowHUDNotifications(_ enabled: Bool) {
+        showHUDNotifications = enabled
+        bookmarkStore.showHUDNotifications = enabled
+        if !enabled {
+            hudDismissTask?.cancel()
+            hudMessage = nil
+        }
+    }
+
+    public func setDefaultLaunchView(_ view: DefaultLaunchView) {
+        defaultLaunchView = view
+        bookmarkStore.defaultLaunchView = view
+    }
+
+    public func setDefaultSplitOrientation(_ orientation: SplitOrientation) {
+        defaultSplitOrientation = orientation
+        bookmarkStore.defaultSplitOrientation = orientation
+    }
+
+    public func setMiscMaxFileSizeMB(_ mb: Double) {
+        let clamped = min(max(mb, 2.0), 8.0)
+        miscMaxFileSizeMB = clamped
+        bookmarkStore.miscMaxFileSizeMB = clamped
+    }
+
+    public func setPreviewCacheMaxGB(_ gb: Int) {
+        let clamped = min(max(gb, 1), 16)
+        previewCacheMaxGB = clamped
+        bookmarkStore.previewCacheMaxGB = clamped
+        imagePipeline.diskCache.trimIfExceeding(maxBytes: Int64(clamped) * 1024 * 1024 * 1024)
+    }
+
+    public func setImportScrollSpanDays(_ days: Int) {
+        let clamped = min(max(days, 1), 30)
+        importScrollSpanDays = clamped
+        bookmarkStore.importScrollSpanDays = clamped
+    }
+
+    public func toggleLibraryMode() {
+        setLibraryMode(!isLibraryMode)
+    }
+
+    public func setLibraryMode(_ enabled: Bool) {
+        guard isLibraryMode != enabled else { return }
+        isLibraryMode = enabled
+        if enabled {
+            libraryViewModel.loadIfNeeded(finalRoot: finalRoot)
+            showHUD("Final Photo Library")
+        } else {
+            libraryViewModel.closeLightbox()
+            showHUD("Culling Workspace")
+        }
     }
 
     public func toggleMetadataInspector() {
@@ -472,6 +609,7 @@ public final class CullingViewModel: ObservableObject {
         let pairsSnapshot = pairs
         let lensFlag = lensCorrectionEnabled
         let maxPx = proxyMaxPixels
+        let maxCacheBytes = Int64(previewCacheMaxGB) * 1024 * 1024 * 1024
         let pipeline = imagePipeline
 
         previewBuildProgress = PreviewBuildProgress(
@@ -484,7 +622,8 @@ public final class CullingViewModel: ObservableObject {
             await pipeline.buildDiskPreviews(
                 pairs: pairsSnapshot,
                 lensCorrectionEnabled: lensFlag,
-                proxyMaxPixels: maxPx
+                proxyMaxPixels: maxPx,
+                maxCacheBytes: maxCacheBytes
             ) { [weak self] progress in
                 Task { @MainActor [weak self] in
                     self?.previewBuildProgress = progress
@@ -532,6 +671,9 @@ public final class CullingViewModel: ObservableObject {
         let canonical = PathMirrorService.canonicalDirectoryURL(url)
         finalRoot = canonical
         bookmarkStore.saveFinalRoot(canonical)
+        if isLibraryMode {
+            libraryViewModel.refresh(finalRoot: canonical)
+        }
     }
 
     public func refreshCandidateShootFolders() {
@@ -580,6 +722,7 @@ public final class CullingViewModel: ObservableObject {
 
             imagePipeline.clearMemoryCaches()
             metadataCache.removeAll()
+            isLibraryMode = false
             currentShootFolder = canonical
             bookmarkStore.saveLastShootFolder(canonical)
             pairs = scanned
@@ -826,7 +969,8 @@ public final class CullingViewModel: ObservableObject {
             editingRoot: editingRoot,
             finalRoot: finalRoot,
             pairs: pairs,
-            decisions: decisions
+            decisions: decisions,
+            miscMaxFileSizeMB: miscMaxFileSizeMB
         )
         activeExecutionPlan = plan
         executionProgress = nil
@@ -847,7 +991,11 @@ public final class CullingViewModel: ObservableObject {
 
         let currentDecisions = decisions
         let engine = executionEngine
+        let editingRootSnapshot = editingRoot
         let lensFlag = lensCorrectionEnabled
+        let miscMaxMB = miscMaxFileSizeMB
+        let passCounterEnabled = appendPassCounterOnExecute
+        let deleteEmptyEnabled = deleteEmptyEditingFolders
 
         Task { [weak self] in
             guard let self else { return }
@@ -855,7 +1003,11 @@ public final class CullingViewModel: ObservableObject {
                 plan: plan,
                 decisions: currentDecisions,
                 conflictStrategy: conflictStrategy,
-                lensCorrectionEnabled: lensFlag
+                editingRoot: editingRootSnapshot,
+                lensCorrectionEnabled: lensFlag,
+                miscMaxFileSizeMB: miscMaxMB,
+                appendPassCounter: passCounterEnabled,
+                deleteEmptyEditingFolder: deleteEmptyEnabled
             ) { [weak self] progress in
                 Task { @MainActor [weak self] in
                     self?.executionProgress = progress
@@ -864,7 +1016,25 @@ public final class CullingViewModel: ObservableObject {
 
             self.isExecutingBatch = false
             self.executionResult = result
-            self.rescanCurrentFolder()
+
+            if result.deletedEmptyShootFolder {
+                self.closeCurrentShootFolder()
+                self.bookmarkStore.saveLastShootFolder(nil)
+                self.refreshCandidateShootFolders()
+            } else if let renamedURL = result.renamedShootFolderURL {
+                let canonicalRenamed = PathMirrorService.canonicalDirectoryURL(renamedURL)
+                self.currentShootFolder = canonicalRenamed
+                self.bookmarkStore.saveLastShootFolder(canonicalRenamed)
+                self.refreshCandidateShootFolders()
+                self.rescanCurrentFolder()
+            } else {
+                self.rescanCurrentFolder()
+            }
+
+            if (result.movedToFinalCount > 0 || result.exportedToMiscCount > 0),
+               let finalRoot = self.finalRoot {
+                self.libraryViewModel.refresh(finalRoot: finalRoot)
+            }
         }
     }
 
@@ -879,9 +1049,9 @@ public final class CullingViewModel: ObservableObject {
         cancelInFlightFullResolutionLoads()
         selectedPairID = id
 
-        // Burst-Aware Zoom Persistence: preserve exact zoom & normalized pan focal point within the same burst;
-        // reset cleanly to Fit-to-View when stepping outside that burst.
-        if !stayInSameBurst {
+        // Burst-Aware Zoom Persistence: preserve exact zoom & normalized pan focal point within the same burst
+        // when enabled in Settings; otherwise reset cleanly to Fit-to-View.
+        if !(preserveZoomAcrossBursts && stayInSameBurst) {
             resetZoomToFit()
         }
 
@@ -1319,6 +1489,7 @@ public final class CullingViewModel: ObservableObject {
     }
 
     public func showHUD(_ message: String) {
+        guard showHUDNotifications else { return }
         hudDismissTask?.cancel()
         hudMessage = message
         hudDismissTask = Task { [weak self] in
@@ -1367,7 +1538,7 @@ public final class CullingViewModel: ObservableObject {
         }
 
         if modifiers.contains(.command) && !modifiers.contains(.control) && !modifiers.contains(.option) {
-            if characters?.lowercased() == "z" {
+            if characters?.lowercased() == "z" && !isLibraryMode {
                 if modifiers.contains(.shift) {
                     redoLastFlag()
                 } else {
@@ -1375,10 +1546,48 @@ public final class CullingViewModel: ObservableObject {
                 }
                 return true
             }
+            if characters?.lowercased() == "l" {
+                toggleLibraryMode()
+                return true
+            }
             return false
         }
 
         guard !modifiers.contains(.control), !modifiers.contains(.option) else {
+            return false
+        }
+
+        // In Final Photo Library mode, support Lightbox navigation (Esc, Left/Right, I) and avoid firing culling keys
+        if isLibraryMode {
+            switch keyCode {
+            case 53: // Escape closes lightbox
+                if libraryViewModel.lightboxItemID != nil {
+                    libraryViewModel.closeLightbox()
+                    return true
+                }
+            case 123: // Left Arrow in lightbox
+                if libraryViewModel.lightboxItemID != nil {
+                    libraryViewModel.selectPreviousLightbox()
+                    return true
+                }
+            case 124: // Right Arrow in lightbox
+                if libraryViewModel.lightboxItemID != nil {
+                    libraryViewModel.selectNextLightbox()
+                    return true
+                }
+            default:
+                break
+            }
+            if let ch = characters?.lowercased() {
+                if ch == "i" && libraryViewModel.lightboxItemID != nil {
+                    libraryViewModel.showLightboxInspector.toggle()
+                    return true
+                }
+                if ch == "?" {
+                    showShortcutsPopover.toggle()
+                    return true
+                }
+            }
             return false
         }
 

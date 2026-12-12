@@ -9,6 +9,7 @@ public struct FolderSetupSheet: View {
     public let finalRoot: URL?
     public let currentShootFolder: URL?
     public let candidateShootFolders: [URL]
+    public let appearanceMode: AppAppearanceMode
     public let onSelectEditingRoot: (URL) -> Void
     public let onSelectFinalRoot: (URL) -> Void
     public let onOpenShootFolder: (URL) -> Void
@@ -20,6 +21,7 @@ public struct FolderSetupSheet: View {
         finalRoot: URL?,
         currentShootFolder: URL?,
         candidateShootFolders: [URL],
+        appearanceMode: AppAppearanceMode = .dark,
         onSelectEditingRoot: @escaping (URL) -> Void,
         onSelectFinalRoot: @escaping (URL) -> Void,
         onOpenShootFolder: @escaping (URL) -> Void
@@ -28,6 +30,7 @@ public struct FolderSetupSheet: View {
         self.finalRoot = finalRoot
         self.currentShootFolder = currentShootFolder
         self.candidateShootFolders = candidateShootFolders
+        self.appearanceMode = appearanceMode
         self.onSelectEditingRoot = onSelectEditingRoot
         self.onSelectFinalRoot = onSelectFinalRoot
         self.onOpenShootFolder = onOpenShootFolder
@@ -225,7 +228,7 @@ public struct FolderSetupSheet: View {
         .padding(20)
         .frame(width: 620)
         .background(CullTheme.surfaceBackground)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(appearanceMode.preferredColorScheme)
     }
 
     private func rootRow(

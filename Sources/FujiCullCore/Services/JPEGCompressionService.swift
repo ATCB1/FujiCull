@@ -46,17 +46,18 @@ public struct JPEGCompressionService: Sendable {
         return Int64(vals?.fileSize ?? 0)
     }
 
-    public func requiresCompression(at url: URL) -> Bool {
-        fileSizeBytes(at: url) > Self.maxUntouchedBytes
+    public func requiresCompression(at url: URL, maxBytes: Int64 = JPEGCompressionService.maxUntouchedBytes) -> Bool {
+        fileSizeBytes(at: url) > maxBytes
     }
 
-    // MARK: - Keep JPEG Misc (Smart 3–4 MB JPEG Compression)
+    // MARK: - Keep JPEG Misc (Smart Compression)
 
-    /// Re-encodes `sourceURL` into `destinationURL` within ~3.0–4.0 MB while preserving all EXIF,
-    /// orientation, IPTC, ICC profile, and raw binary Fujifilm MakerNote tags.
+    /// Re-encodes `sourceURL` into `destinationURL` within `~[(maxBytes - 1 MB), maxBytes]` while preserving
+    /// all EXIF, orientation, IPTC, ICC profile, and raw binary Fujifilm MakerNote tags.
     public func compressPreservingMetadata(
         from sourceURL: URL,
-        to destinationURL: URL
+        to destinationURL: URL,
+        maxBytes: Int64 = JPEGCompressionService.maxUntouchedBytes
     ) throws -> JPEGCompressionOutcome {
         let origSize = fileSizeBytes(at: sourceURL)
         guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil) else {
@@ -67,23 +68,25 @@ public struct JPEGCompressionService: Sendable {
 
         var encodedData = binarySearchQuality(
             preservedSegments: preservedSegments,
+            maxBytes: maxBytes,
             encodeAtQuality: { quality, maxDim in
                 self.encodeFromImageSource(source: source, quality: quality, maxPixelSize: maxDim)
             },
             maxPixelSize: nil
         )
 
-        if let current = encodedData, Int64(current.count) > Self.maxUntouchedBytes {
+        if let current = encodedData, Int64(current.count) > maxBytes {
             for maxDim in [7200, 5600, 4400, 3400] {
                 if let resized = binarySearchQuality(
                     preservedSegments: preservedSegments,
+                    maxBytes: maxBytes,
                     encodeAtQuality: { quality, dim in
                         self.encodeFromImageSource(source: source, quality: quality, maxPixelSize: dim)
                     },
                     maxPixelSize: maxDim
                 ) {
                     encodedData = resized
-                    if Int64(resized.count) <= Self.maxUntouchedBytes {
+                    if Int64(resized.count) <= maxBytes {
                         break
                     }
                 }
@@ -117,6 +120,7 @@ public struct JPEGCompressionService: Sendable {
         from rawURL: URL,
         to destinationURL: URL,
         lensCorrectionEnabled: Bool = true,
+        maxBytes: Int64 = JPEGCompressionService.maxUntouchedBytes,
         decoder: RawImageDecoder = RawImageDecoder()
     ) throws -> JPEGCompressionOutcome {
         let origSize = fileSizeBytes(at: rawURL)
@@ -140,6 +144,7 @@ public struct JPEGCompressionService: Sendable {
 
         var encodedData = binarySearchQuality(
             preservedSegments: preservedSegments,
+            maxBytes: maxBytes,
             encodeAtQuality: { quality, maxDim in
                 self.encodeCGImage(
                     cgImage,
@@ -151,10 +156,11 @@ public struct JPEGCompressionService: Sendable {
             maxPixelSize: nil
         )
 
-        if let current = encodedData, Int64(current.count) > Self.maxUntouchedBytes {
+        if let current = encodedData, Int64(current.count) > maxBytes {
             for maxDim in [7200, 5600, 4400, 3400] {
                 if let resized = binarySearchQuality(
                     preservedSegments: preservedSegments,
+                    maxBytes: maxBytes,
                     encodeAtQuality: { quality, dim in
                         self.encodeCGImage(
                             cgImage,
@@ -166,7 +172,7 @@ public struct JPEGCompressionService: Sendable {
                     maxPixelSize: maxDim
                 ) {
                     encodedData = resized
-                    if Int64(resized.count) <= Self.maxUntouchedBytes {
+                    if Int64(resized.count) <= maxBytes {
                         break
                     }
                 }
@@ -195,9 +201,12 @@ public struct JPEGCompressionService: Sendable {
 
     private func binarySearchQuality(
         preservedSegments: PreservedJPEGSegments,
+        maxBytes: Int64,
         encodeAtQuality: (Double, Int?) -> Data?,
         maxPixelSize: Int?
     ) -> Data? {
+        let targetMin = max(Int64(512 * 1024), maxBytes - (1024 * 1024))
+        let targetMax = Int64(Double(maxBytes) * 0.975)
         var low: Double = 0.12
         var high: Double = 0.96
         var bestWithinCeiling: Data?
@@ -215,9 +224,9 @@ public struct JPEGCompressionService: Sendable {
                 smallestOverall = candidate
             }
 
-            if size <= Self.maxUntouchedBytes {
+            if size <= maxBytes {
                 bestWithinCeiling = candidate
-                if size >= Self.targetMinBytes && size <= Self.targetMaxBytes {
+                if size >= targetMin && size <= targetMax {
                     return candidate
                 }
                 low = mid

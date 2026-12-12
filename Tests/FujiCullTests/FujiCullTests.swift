@@ -552,4 +552,210 @@ struct FujiCullTests {
             #expect(res2.skippedIdenticalCount == 3)
         }
     }
+
+    // MARK: - V3 Tests: Pass Counter, Empty Editing Folder Cleanup, Final Library Scanner, & Scroll Date Buckets
+
+    @Test func v3PassCounterHelpersAndFinalPathMirroringStripsPassSuffix() throws {
+        #expect(PathMirrorService.passCount(ofFolderName: "10-12-26") == 0)
+        #expect(PathMirrorService.passCount(ofFolderName: "10-12-26 1P") == 1)
+        #expect(PathMirrorService.passCount(ofFolderName: "10-12-26 2P") == 2)
+        #expect(PathMirrorService.passCount(ofFolderName: "2026-12-10 - London 12P") == 12)
+
+        #expect(PathMirrorService.incrementingPassSuffix(ofFolderName: "10-12-26") == "10-12-26 1P")
+        #expect(PathMirrorService.incrementingPassSuffix(ofFolderName: "10-12-26 1P") == "10-12-26 2P")
+        #expect(PathMirrorService.incrementingPassSuffix(ofFolderName: "10-12-26 2P") == "10-12-26 3P")
+        #expect(PathMirrorService.strippingPassSuffix(fromFolderName: "10-12-26 2P") == "10-12-26")
+        #expect(PathMirrorService.strippingPassSuffix(fromFolderName: "10-12-26") == "10-12-26")
+
+        let editing = URL(fileURLWithPath: "/Volumes/SSD/EDITING", isDirectory: true)
+        let finalRoot = URL(fileURLWithPath: "/Volumes/SSD/FINAL", isDirectory: true)
+        let shootPass2 = URL(fileURLWithPath: "/Volumes/SSD/EDITING/Japan_Trip/Day_01 2P", isDirectory: true)
+
+        let mirrored = try PathMirrorService.mirroredFinalDirectory(
+            editingRoot: editing,
+            finalRoot: finalRoot,
+            shootFolder: shootPass2
+        )
+        #expect(mirrored.standardizedFileURL.path == "/Volumes/SSD/FINAL/Japan_Trip/Day_01")
+    }
+
+    @Test func v3BatchExecutionAppendsPassCounterAndDeletesEmptyEditingFolder() async throws {
+        try await withTempDirectory { root in
+            let editingRoot = root.appendingPathComponent("EDITING", isDirectory: true)
+            let finalRoot = root.appendingPathComponent("FINAL", isDirectory: true)
+            let shoot = editingRoot.appendingPathComponent("10-12-26", isDirectory: true)
+            try FileManager.default.createDirectory(at: shoot, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: finalRoot, withIntermediateDirectories: true)
+
+            let raw1 = shoot.appendingPathComponent("DSCF0001.RAF")
+            let jpg1 = shoot.appendingPathComponent("DSCF0001.JPG")
+            let raw2 = shoot.appendingPathComponent("DSCF0002.RAF")
+            let jpg2 = shoot.appendingPathComponent("DSCF0002.JPG")
+            let raw3 = shoot.appendingPathComponent("DSCF0003.RAF")
+            let jpg3 = shoot.appendingPathComponent("DSCF0003.JPG")
+            try Data("raw1".utf8).write(to: raw1)
+            try Data("jpg1".utf8).write(to: jpg1)
+            try Data("raw2".utf8).write(to: raw2)
+            try Data("jpg2".utf8).write(to: jpg2)
+            try Data("raw3".utf8).write(to: raw3)
+            try Data("jpg3".utf8).write(to: jpg3)
+
+            let scanner = FolderScanner()
+            let engine = BatchExecutionEngine()
+
+            // Pass 1: Keep JPEG Final on shot 1 only; shots 2 & 3 remain -> folder becomes "10-12-26 1P"
+            let pairs1 = try scanner.scan(shootFolder: shoot)
+            let decisions1: [String: CullFlag] = [pairs1[0].id: .keepJPEG]
+            let plan1 = engine.buildPlan(
+                shootFolder: shoot,
+                editingRoot: editingRoot,
+                finalRoot: finalRoot,
+                pairs: pairs1,
+                decisions: decisions1
+            )
+            let res1 = await engine.execute(
+                plan: plan1,
+                decisions: decisions1,
+                conflictStrategy: .requireManualResolution,
+                editingRoot: editingRoot,
+                appendPassCounter: true,
+                deleteEmptyEditingFolder: true
+            ) { _ in }
+
+            #expect(res1.allSucceeded)
+            #expect(res1.movedToFinalCount == 1)
+            #expect(!res1.deletedEmptyShootFolder)
+            let renamedPass1 = try #require(res1.renamedShootFolderURL)
+            #expect(renamedPass1.lastPathComponent == "10-12-26 1P")
+            #expect(FileManager.default.fileExists(atPath: renamedPass1.path))
+            #expect(FileManager.default.fileExists(atPath: finalRoot.appendingPathComponent("10-12-26/DSCF0001.JPG").path))
+
+            // Pass 2: Keep JPEG Final on shot 2; shot 3 still remains -> folder becomes "10-12-26 2P"
+            // and exports to SAME FINAL/10-12-26/ (stripping "1P"!)
+            let pairs2 = try scanner.scan(shootFolder: renamedPass1)
+            #expect(pairs2.count == 2)
+            let decisions2: [String: CullFlag] = [pairs2[0].id: .keepJPEG]
+            let plan2 = engine.buildPlan(
+                shootFolder: renamedPass1,
+                editingRoot: editingRoot,
+                finalRoot: finalRoot,
+                pairs: pairs2,
+                decisions: decisions2
+            )
+            let res2 = await engine.execute(
+                plan: plan2,
+                decisions: decisions2,
+                conflictStrategy: .requireManualResolution,
+                editingRoot: editingRoot,
+                appendPassCounter: true,
+                deleteEmptyEditingFolder: true
+            ) { _ in }
+
+            #expect(res2.allSucceeded)
+            #expect(res2.movedToFinalCount == 1)
+            #expect(!res2.deletedEmptyShootFolder)
+            let renamedPass2 = try #require(res2.renamedShootFolderURL)
+            #expect(renamedPass2.lastPathComponent == "10-12-26 2P")
+            #expect(FileManager.default.fileExists(atPath: finalRoot.appendingPathComponent("10-12-26/DSCF0002.JPG").path))
+
+            // Pass 3: Keep JPEG Final on final remaining shot 3 -> folder now empty, safely trashed!
+            let pairs3 = try scanner.scan(shootFolder: renamedPass2)
+            #expect(pairs3.count == 1)
+            let decisions3: [String: CullFlag] = [pairs3[0].id: .keepJPEG]
+            let plan3 = engine.buildPlan(
+                shootFolder: renamedPass2,
+                editingRoot: editingRoot,
+                finalRoot: finalRoot,
+                pairs: pairs3,
+                decisions: decisions3
+            )
+            let res3 = await engine.execute(
+                plan: plan3,
+                decisions: decisions3,
+                conflictStrategy: .requireManualResolution,
+                editingRoot: editingRoot,
+                appendPassCounter: true,
+                deleteEmptyEditingFolder: true
+            ) { _ in }
+
+            #expect(res3.allSucceeded)
+            #expect(res3.movedToFinalCount == 1)
+            #expect(res3.deletedEmptyShootFolder)
+            #expect(res3.renamedShootFolderURL == nil)
+            #expect(!FileManager.default.fileExists(atPath: renamedPass2.path))
+            #expect(FileManager.default.fileExists(atPath: finalRoot.appendingPathComponent("10-12-26/DSCF0003.JPG").path))
+            #expect(FileManager.default.fileExists(atPath: editingRoot.path))
+        }
+    }
+
+    @Test func v3FinalLibraryScannerClassifiesFinalAndMiscPhotosRecursively() async throws {
+        try await withTempDirectory { root in
+            let finalRoot = root.appendingPathComponent("FINAL", isDirectory: true)
+            let dayDir = finalRoot.appendingPathComponent("2026-12-10_Tokyo", isDirectory: true)
+            let miscDir = dayDir.appendingPathComponent("misc", isDirectory: true)
+            try FileManager.default.createDirectory(at: miscDir, withIntermediateDirectories: true)
+
+            let finalPhoto = dayDir.appendingPathComponent("DSCF1001.JPG")
+            let miscPhoto = miscDir.appendingPathComponent("DSCF1002.JPG")
+            let videoFile = dayDir.appendingPathComponent("DSCF1003.MOV")
+            let hiddenFile = dayDir.appendingPathComponent(".DS_Store")
+
+            try Data("finaljpg".utf8).write(to: finalPhoto)
+            try Data("miscjpg".utf8).write(to: miscPhoto)
+            try Data("video".utf8).write(to: videoFile)
+            try Data("hidden".utf8).write(to: hiddenFile)
+
+            let scanner = FinalLibraryScanner()
+            let items = await scanner.scanLibrary(finalRoot: finalRoot) { _ in }
+
+            #expect(items.count == 2)
+            let finalItem = try #require(items.first(where: { $0.baseName == "DSCF1001" }))
+            let miscItem = try #require(items.first(where: { $0.baseName == "DSCF1002" }))
+
+            #expect(!finalItem.isMisc)
+            #expect(finalItem.shootFolderLabel == "2026-12-10_Tokyo")
+            #expect(miscItem.isMisc)
+            #expect(miscItem.shootFolderLabel == "2026-12-10_Tokyo")
+        }
+    }
+
+    @Test func v3ImportScrollDateBucketsGroupByCustomSpanAndSkipEmptyGaps() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone.current
+
+        func makeItem(_ id: String, year: Int, month: Int, day: Int) -> ImportPhotoItem {
+            let date = cal.date(from: DateComponents(year: year, month: month, day: day, hour: 14, minute: 0))!
+            return ImportPhotoItem(
+                id: id,
+                baseName: id,
+                rawURL: nil,
+                jpegURL: URL(fileURLWithPath: "/tmp/\(id).JPG"),
+                captureDate: date,
+                hasEXIFDate: true,
+                totalSizeBytes: 100
+            )
+        }
+
+        // Photos on Dec 1, Dec 2, Dec 3 (fit inside first 3-day bucket Dec 1..3),
+        // then a gap until Dec 10 and Dec 12 (fit inside second 3-day bucket Dec 10..12)
+        let items = [
+            makeItem("A", year: 2026, month: 12, day: 1),
+            makeItem("B", year: 2026, month: 12, day: 2),
+            makeItem("C", year: 2026, month: 12, day: 3),
+            makeItem("D", year: 2026, month: 12, day: 10),
+            makeItem("E", year: 2026, month: 12, day: 12)
+        ]
+
+        let buckets3d = ImportGroupingEngine.buildScrollDateBuckets(for: items, cutoffHour: 4, spanDays: 3, calendar: cal)
+        #expect(buckets3d.count == 2)
+        #expect(buckets3d[0].startDayKey == "2026-12-01")
+        #expect(buckets3d[0].endDayKey == "2026-12-03")
+        #expect(buckets3d[0].itemCount == 3)
+        #expect(buckets3d[1].startDayKey == "2026-12-10")
+        #expect(buckets3d[1].endDayKey == "2026-12-12")
+        #expect(buckets3d[1].itemCount == 2)
+
+        let buckets1d = ImportGroupingEngine.buildScrollDateBuckets(for: items, cutoffHour: 4, spanDays: 1, calendar: cal)
+        #expect(buckets1d.count == 5)
+    }
 }

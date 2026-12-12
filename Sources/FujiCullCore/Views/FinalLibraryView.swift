@@ -1,0 +1,601 @@
+import AppKit
+import CoreGraphics
+import SwiftUI
+
+/// Chronological Photo Library browsing everything inside the configured `FINAL/` root,
+/// with Final/Misc filtering, date range presets & custom date pickers, search, and a full lightbox inspector.
+public struct FinalLibraryView: View {
+    @ObservedObject public var libraryVM: FinalLibraryViewModel
+    @ObservedObject public var mainVM: CullingViewModel
+
+    public init(libraryVM: FinalLibraryViewModel, mainVM: CullingViewModel) {
+        self.libraryVM = libraryVM
+        self.mainVM = mainVM
+    }
+
+    public var body: some View {
+        ZStack {
+            mainVM.canvasBackgroundColor
+
+            if mainVM.finalRoot == nil {
+                unconfiguredFinalRootView
+            } else if let lightboxItem = libraryVM.currentLightboxItem {
+                lightboxOverlay(item: lightboxItem)
+            } else {
+                libraryGridContent
+            }
+        }
+        .onAppear {
+            libraryVM.loadIfNeeded(finalRoot: mainVM.finalRoot)
+        }
+        .onChange(of: mainVM.finalRoot) { _, newRoot in
+            libraryVM.refresh(finalRoot: newRoot)
+        }
+    }
+
+    // MARK: - Main Chronological Grid View
+
+    private var libraryGridContent: some View {
+        VStack(spacing: 0) {
+            filterControlBar
+
+            Rectangle()
+                .fill(CullTheme.hairlineBorder)
+                .frame(height: 1)
+
+            if libraryVM.isScanning && libraryVM.allItems.isEmpty {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("Scanning Final Photo Library…")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(CullTheme.primaryText)
+                    if libraryVM.discoveredCount > 0 {
+                        Text("\(libraryVM.discoveredCount) photos indexed")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(CullTheme.secondaryText)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if libraryVM.groupedSections.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "photo.stack")
+                        .font(.system(size: 36, weight: .ultraLight))
+                        .foregroundStyle(CullTheme.mutedText)
+                    Text(libraryVM.allItems.isEmpty
+                         ? "No Photos in Final Root Yet"
+                         : "No Photos Match Current Filters")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(CullTheme.primaryText)
+                    if libraryVM.allItems.isEmpty {
+                        Text("Final Root: \(mainVM.finalRoot?.path ?? "")")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(CullTheme.secondaryText)
+                    } else {
+                        Button("Reset Filters") {
+                            libraryVM.miscFilter = .all
+                            libraryVM.datePreset = .allTime
+                            libraryVM.searchQuery = ""
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                GeometryReader { geo in
+                    let spacing: CGFloat = 12
+                    let horizontalPadding: CGFloat = 18
+                    let usableW = max(200, geo.size.width - horizontalPadding * 2)
+                    let colCount = max(1, Int((usableW + spacing) / (CGFloat(libraryVM.thumbnailWidth) + spacing)))
+                    let columns = Array(repeating: GridItem(.flexible(minimum: 110), spacing: spacing, alignment: .top), count: colCount)
+                    let sections = libraryVM.groupedSections
+
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 22) {
+                            ForEach(sections) { section in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    // Date Section Header
+                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                        Text(section.displayTitle)
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(CullTheme.primaryText)
+
+                                        Text("\(section.items.count) photo\(section.items.count == 1 ? "" : "s")")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(CullTheme.secondaryText)
+
+                                        ScrollView(.horizontal, showsIndicators: false) {
+                                            HStack(spacing: 4) {
+                                                ForEach(section.shootNames, id: \.self) { shoot in
+                                                    Text(shoot)
+                                                        .font(.system(size: 10, design: .monospaced))
+                                                        .foregroundStyle(CullTheme.secondaryText)
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 2)
+                                                        .background(
+                                                            Capsule(style: .continuous)
+                                                                .fill(CullTheme.surfaceBackground)
+                                                                .overlay(
+                                                                    Capsule(style: .continuous)
+                                                                        .stroke(CullTheme.hairlineBorder, lineWidth: 0.75)
+                                                                )
+                                                        )
+                                                }
+                                            }
+                                        }
+
+                                        Spacer()
+                                    }
+
+                                    LazyVGrid(columns: columns, spacing: 12) {
+                                        ForEach(section.items) { item in
+                                            LibraryPhotoCard(
+                                                item: item,
+                                                thumbnailHeight: CGFloat(libraryVM.thumbnailWidth) * 0.72,
+                                                imagePipeline: libraryVM.imagePipeline,
+                                                onOpen: { libraryVM.openLightbox(for: item) },
+                                                onRevealInFinder: { libraryVM.revealInFinder(item.url) }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, horizontalPadding)
+                        .padding(.vertical, 16)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Top Filter Bar
+
+    private var filterControlBar: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                // Misc Filter Segmented Control (All / Final Only / Misc Only)
+                HStack(spacing: 2) {
+                    ForEach(LibraryMiscFilter.allCases) { filter in
+                        let active = libraryVM.miscFilter == filter
+                        let countLabel: Int = {
+                            switch filter {
+                            case .all: return libraryVM.allItems.count
+                            case .finalOnly: return libraryVM.totalFinalOnlyCount
+                            case .miscOnly: return libraryVM.totalMiscOnlyCount
+                            }
+                        }()
+
+                        Button {
+                            libraryVM.miscFilter = filter
+                        } label: {
+                            HStack(spacing: 4) {
+                                if filter == .miscOnly {
+                                    Circle()
+                                        .fill(CullFlag.keepJPEGMisc.badgeColor)
+                                        .frame(width: 6, height: 6)
+                                } else if filter == .finalOnly {
+                                    Circle()
+                                        .fill(CullFlag.keepJPEG.badgeColor)
+                                        .frame(width: 6, height: 6)
+                                }
+                                Text(filter.title)
+                                    .font(.system(size: 11, weight: active ? .semibold : .medium))
+                                    .lineLimit(1)
+                                Text("\(countLabel)")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(active ? CullTheme.primaryText : CullTheme.mutedText)
+                            }
+                            .fixedSize()
+                            .foregroundStyle(active ? CullTheme.primaryText : CullTheme.secondaryText)
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(active ? CullTheme.controlActive : Color.clear)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(CullTheme.canvasBackground)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                        )
+                )
+
+                // Date Preset Picker
+                Picker("Date Range", selection: $libraryVM.datePreset) {
+                    ForEach(LibraryDatePreset.allCases) { preset in
+                        Text(preset.title).tag(preset)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 122)
+
+                // Inline Custom Date Range Pickers when Custom Range is active
+                if libraryVM.datePreset == .customRange {
+                    HStack(spacing: 6) {
+                        DatePicker(
+                            "From",
+                            selection: $libraryVM.customStartDate,
+                            displayedComponents: .date
+                        )
+                        .labelsHidden()
+                        .datePickerStyle(.compact)
+
+                        Text("→")
+                            .font(.system(size: 11))
+                            .foregroundStyle(CullTheme.mutedText)
+
+                        DatePicker(
+                            "To",
+                            selection: $libraryVM.customEndDate,
+                            displayedComponents: .date
+                        )
+                        .labelsHidden()
+                        .datePickerStyle(.compact)
+                    }
+                }
+
+                // Search input
+                HStack(spacing: 5) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 10))
+                        .foregroundStyle(CullTheme.mutedText)
+                    TextField("Search filename or shoot…", text: $libraryVM.searchQuery)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11))
+                        .frame(width: 155)
+                    if !libraryVM.searchQuery.isEmpty {
+                        Button {
+                            libraryVM.searchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(CullTheme.mutedText)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(CullTheme.canvasBackground)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                        )
+                )
+
+                Spacer(minLength: 6)
+
+                // Showing count
+                Text("\(libraryVM.filteredItems.count) shown")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(CullTheme.secondaryText)
+                    .fixedSize()
+
+                // Sort Direction Toggle
+                Button {
+                    libraryVM.sortNewestFirst.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: libraryVM.sortNewestFirst ? "arrow.down" : "arrow.up")
+                            .font(.system(size: 9.5))
+                        Text(libraryVM.sortNewestFirst ? "Newest" : "Oldest")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(CullTheme.secondaryText)
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(CullTheme.elevatedSurface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Toggle Chronological Sort Order")
+
+                // Thumbnail Size Slider
+                HStack(spacing: 5) {
+                    Image(systemName: "photo")
+                        .font(.system(size: 9))
+                        .foregroundStyle(CullTheme.mutedText)
+                    Slider(value: $libraryVM.thumbnailWidth, in: 130...320)
+                        .controlSize(.mini)
+                        .frame(width: 84)
+                    Image(systemName: "photo")
+                        .font(.system(size: 12))
+                        .foregroundStyle(CullTheme.secondaryText)
+                }
+
+                // Refresh Library
+                Button {
+                    libraryVM.refresh(finalRoot: mainVM.finalRoot)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(CullTheme.secondaryText)
+                        .frame(width: 26, height: 26)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(CullTheme.elevatedSurface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                                )
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Rescan Final Photo Library")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(CullTheme.surfaceBackground)
+        }
+    }
+
+    // MARK: - Full-Size Lightbox Inspector
+
+    private func lightboxOverlay(item: LibraryPhotoItem) -> some View {
+        VStack(spacing: 0) {
+            // Lightbox Top Bar
+            HStack(spacing: 10) {
+                Button {
+                    libraryVM.closeLightbox()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("Back to Library")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(CullTheme.primaryText)
+                    .padding(.horizontal, 9)
+                    .frame(height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(CullTheme.elevatedSurface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text(item.fileName)
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(CullTheme.primaryText)
+                        if item.isMisc {
+                            Text("MISC")
+                                .font(.system(size: 9, weight: .bold, design: .rounded))
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(RoundedRectangle(cornerRadius: 3).fill(CullFlag.keepJPEGMisc.badgeColor))
+                        }
+                    }
+                    Text("\(item.shootFolderLabel) · \(PhotoMetadata.formatBytes(item.fileSizeBytes))")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(CullTheme.secondaryText)
+                }
+
+                Spacer()
+
+                HStack(spacing: 4) {
+                    Button {
+                        libraryVM.selectPreviousLightbox()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .frame(width: 26, height: 26)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(CullTheme.elevatedSurface))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        libraryVM.selectNextLightbox()
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .frame(width: 26, height: 26)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(CullTheme.elevatedSurface))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    libraryVM.revealInFinder(item.url)
+                } label: {
+                    Label("Reveal in Finder", systemImage: "folder")
+                        .font(.system(size: 11))
+                }
+                .controlSize(.small)
+
+                Button {
+                    libraryVM.showLightboxInspector.toggle()
+                } label: {
+                    Image(systemName: "info.circle")
+                        .foregroundStyle(libraryVM.showLightboxInspector ? CullTheme.primaryText : CullTheme.secondaryText)
+                        .frame(width: 26, height: 26)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5)
+                                .fill(libraryVM.showLightboxInspector ? CullTheme.controlActive : CullTheme.elevatedSurface)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Toggle Metadata Inspector")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(CullTheme.surfaceBackground)
+
+            Rectangle().fill(CullTheme.hairlineBorder).frame(height: 1)
+
+            HStack(spacing: 0) {
+                ZStack {
+                    mainVM.canvasBackgroundColor
+
+                    PhotoViewportRepresentable(
+                        content: .single(decoded: libraryVM.lightboxDecodedImage),
+                        transform: libraryVM.lightboxTransform,
+                        backgroundColor: mainVM.nsCanvasBackgroundColor,
+                        onTransformChange: { libraryVM.lightboxTransform = $0 }
+                    )
+
+                    if libraryVM.isLoadingLightboxImage && libraryVM.lightboxDecodedImage == nil {
+                        ProgressView()
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if libraryVM.showLightboxInspector {
+                    MetadataInspectorView(
+                        pair: PhotoPair(
+                            id: item.id,
+                            baseName: item.baseName,
+                            rawURL: item.imageRole == .raw ? item.url : nil,
+                            jpegURL: item.imageRole == .jpeg ? item.url : nil
+                        ),
+                        metadata: libraryVM.lightboxMetadata,
+                        isLoading: libraryVM.lightboxMetadata == nil,
+                        rawLensProfileSupported: nil,
+                        visibleFields: mainVM.visibleMetadataFields,
+                        appearanceMode: mainVM.appearanceMode,
+                        onToggleField: { mainVM.toggleMetadataField($0) },
+                        onApplyFieldPreset: { mainVM.applyMetadataFieldPreset($0) },
+                        onClose: { libraryVM.showLightboxInspector = false }
+                    )
+                }
+            }
+        }
+    }
+
+    private var unconfiguredFinalRootView: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "photo.on.rectangle")
+                .font(.system(size: 38, weight: .ultraLight))
+                .foregroundStyle(CullTheme.mutedText)
+            Text("Configure Your Final Root Folder")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(CullTheme.primaryText)
+            Text("Set your Final Root directory (e.g. /Volumes/SSD/FINAL) to browse your completed photo library chronologically.")
+                .font(.system(size: 12))
+                .foregroundStyle(CullTheme.secondaryText)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 400)
+            Button("Configure Folders…") {
+                mainVM.showFolderSetupSheet = true
+            }
+            .controlSize(.large)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct LibraryPhotoCard: View {
+    let item: LibraryPhotoItem
+    let thumbnailHeight: CGFloat
+    let imagePipeline: ImageCachePipeline
+    let onOpen: () -> Void
+    let onRevealInFinder: () -> Void
+
+    @ViewState private var thumb: CGImage?
+    @ViewState private var isHovering = false
+
+    private var requestPx: Int {
+        thumbnailHeight > 170 ? 520 : 360
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ZStack {
+                CullTheme.surfaceBackground
+
+                if let cg = resolvedThumb {
+                    Image(decorative: cg, scale: 1.0)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: thumbnailHeight)
+                        .clipped()
+                } else {
+                    Image(systemName: "photo")
+                        .font(.system(size: 20, weight: .ultraLight))
+                        .foregroundStyle(CullTheme.mutedText)
+                }
+
+                VStack {
+                    HStack {
+                        Spacer()
+                        if item.isMisc {
+                            Text("MISC")
+                                .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                                        .fill(CullFlag.keepJPEGMisc.badgeColor.opacity(0.92))
+                                )
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(6)
+            }
+            .frame(height: thumbnailHeight)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(isHovering ? CullTheme.strongBorder : CullTheme.hairlineBorder, lineWidth: isHovering ? 1.5 : 1)
+            )
+
+            HStack(spacing: 4) {
+                Text(item.baseName)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(CullTheme.primaryText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                Text(PhotoMetadata.formatBytes(item.fileSizeBytes))
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(CullTheme.mutedText)
+            }
+        }
+        .padding(6)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isHovering ? CullTheme.elevatedSurface : CullTheme.surfaceBackground.opacity(0.7))
+        )
+        .contentShape(Rectangle())
+        .onHover { isHovering = $0 }
+        .onTapGesture(perform: onOpen)
+        .contextMenu {
+            Button("Open Full View", action: onOpen)
+            Button("Reveal in Finder", action: onRevealInFinder)
+        }
+        .task(id: "\(item.url.path)-\(requestPx)") {
+            if let cached = imagePipeline.cachedThumbnail(for: item.url, maxPixelSize: requestPx) {
+                thumb = cached
+                return
+            }
+            let loaded = await imagePipeline.loadThumbnail(for: item.url, maxPixelSize: requestPx)
+            if !Task.isCancelled { thumb = loaded }
+        }
+    }
+
+    private var resolvedThumb: CGImage? {
+        if let thumb { return thumb }
+        return imagePipeline.cachedThumbnail(for: item.url, maxPixelSize: requestPx)
+    }
+}

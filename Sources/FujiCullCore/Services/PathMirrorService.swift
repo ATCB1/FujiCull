@@ -19,13 +19,36 @@ public struct PathMirrorService: Sendable {
         url.resolvingSymlinksInPath().standardizedFileURL
     }
 
+    /// Parses a trailing pass counter suffix like ` 1P`, ` 2P`, ` 12P` from a folder name.
+    /// Returns `0` when no pass suffix is present.
+    public static func passCount(ofFolderName name: String) -> Int {
+        guard let range = name.range(of: #"\s+(\d+)[Pp]$"#, options: .regularExpression) else {
+            return 0
+        }
+        let matched = name[range].trimmingCharacters(in: .whitespaces)
+        let digits = matched.dropLast()
+        return Int(digits) ?? 0
+    }
+
+    /// Strips a trailing pass counter suffix (e.g., `"10-12-26 2P"` → `"10-12-26"`) so repeated culling
+    /// passes still mirror cleanly into the same `FINAL/` destination folder.
+    public static func strippingPassSuffix(fromFolderName name: String) -> String {
+        guard let range = name.range(of: #"\s+(\d+)[Pp]$"#, options: .regularExpression) else {
+            return name
+        }
+        let stripped = String(name[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+        return stripped.isEmpty ? name : stripped
+    }
+
+    /// Appends ` 1P` or increments an existing ` <N>P` suffix (`"10-12-26"` → `"10-12-26 1P"` → `"10-12-26 2P"`).
+    public static func incrementingPassSuffix(ofFolderName name: String) -> String {
+        let current = passCount(ofFolderName: name)
+        let base = strippingPassSuffix(fromFolderName: name)
+        return "\(base) \(current + 1)P"
+    }
+
     /// Calculates the exact relative path between `editingRoot` and `shootFolder`.
     /// Returns `nil` if `shootFolder` is not equal to or nested inside `editingRoot`.
-    /// Examples:
-    /// - `EDITING` + `EDITING/2026-12-10` -> `"2026-12-10"`
-    /// - `EDITING` + `EDITING/Japan_Trip/Day_01` -> `"Japan_Trip/Day_01"`
-    /// - `EDITING` + `EDITING` -> `""`
-    /// - `EDITING` + `EDITING_2/Shoot` -> `nil`
     public static func relativePath(from editingRoot: URL, to shootFolder: URL) -> String? {
         let rootComponents = canonicalDirectoryURL(editingRoot).pathComponents
         let shootComponents = canonicalDirectoryURL(shootFolder).pathComponents
@@ -50,6 +73,8 @@ public struct PathMirrorService: Sendable {
     }
 
     /// Computes the mirrored directory under `finalRoot` corresponding to `shootFolder` under `editingRoot`.
+    /// Strips any editing pass suffix (` 1P`, ` 2P`, …) from relative path components so subsequent passes
+    /// export into the same `FINAL/<shoot>/` folder rather than creating duplicate pass-suffixed folders.
     public static func mirroredFinalDirectory(
         editingRoot: URL,
         finalRoot: URL,
@@ -65,10 +90,14 @@ public struct PathMirrorService: Sendable {
         if rel.isEmpty {
             return cleanFinal
         }
-        return cleanFinal.appendingPathComponent(rel, isDirectory: true)
+        let cleanedRelative = rel
+            .split(separator: "/")
+            .map { strippingPassSuffix(fromFolderName: String($0)) }
+            .joined(separator: "/")
+        return cleanFinal.appendingPathComponent(cleanedRelative, isDirectory: true)
     }
 
-    /// Returns the mirrored `misc/` subfolder inside `FINAL/<relativePath>/misc/` (for "Keep JPEG Misc" actions).
+    /// Returns the mirrored `misc/` subfolder inside `FINAL/<relativePath>/misc/`.
     public static func mirroredMiscDirectory(
         editingRoot: URL,
         finalRoot: URL,
