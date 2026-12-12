@@ -73,7 +73,7 @@ public enum CullFlag: String, Codable, CaseIterable, Identifiable, Hashable, Sen
         switch self {
         case .keepRAW: return "Keep RAW in editing folder; move JPEG to Trash"
         case .keepJPEG: return "Move JPEG to FINAL/<relativePath>/; move RAW to Trash"
-        case .keepBoth: return "Move JPEG to local JPEG/ subfolder; keep RAW"
+        case .keepBoth: return "Keep RAW in editing folder and JPEG in EDITING/jpegs/<relativePath>/"
         case .discard: return "Move both RAW and JPEG to Trash"
         case .keepJPEGMisc: return "Export JPEG (≤4 MB untouched or smart-compressed 3–4 MB) to FINAL/<relativePath>/misc/; move RAW to Trash"
         case .keepRAWMisc: return "Convert RAW via CIRAWFilter to a 3–4 MB JPEG in FINAL/<relativePath>/misc/; move original RAW (and JPEG if present) to Trash"
@@ -184,10 +184,20 @@ public struct FlagUndoRecord: Equatable, Sendable {
     public let pairID: String
     public let previousFlag: CullFlag?
     public let newFlag: CullFlag?
+    public let previousWasConfirmedKeepBoth: Bool
+    public let newWasConfirmedKeepBoth: Bool
 
-    public init(pairID: String, previousFlag: CullFlag?, newFlag: CullFlag?) {
+    public init(
+        pairID: String,
+        previousFlag: CullFlag?,
+        newFlag: CullFlag?,
+        previousWasConfirmedKeepBoth: Bool = false,
+        newWasConfirmedKeepBoth: Bool = false
+    ) {
         self.pairID = pairID
         self.previousFlag = previousFlag
         self.newFlag = newFlag
+        self.previousWasConfirmedKeepBoth = previousWasConfirmedKeepBoth
+        self.newWasConfirmedKeepBoth = newWasConfirmedKeepBoth
     }
 }

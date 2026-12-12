@@ -36,7 +36,15 @@ public struct BatchExecutionEngine: Sendable {
     ) -> ExecutionPlan {
         let miscMaxBytes = Int64(round(miscMaxFileSizeMB * 1024.0 * 1024.0))
         let canonicalShoot = PathMirrorService.canonicalDirectoryURL(shootFolder)
-        let localJPEGDir = PathMirrorService.localJPEGDirectory(for: canonicalShoot)
+        let mirroredJPEGsDir: URL? = editingRoot.flatMap {
+            try? PathMirrorService.mirroredJPEGsDirectory(editingRoot: $0, shootFolder: canonicalShoot)
+        }
+        let existingMirroredJPEGsDir: URL? = editingRoot.flatMap {
+            PathMirrorService.resolveExistingMirroredJPEGsDirectory(editingRoot: $0, shootFolder: canonicalShoot)
+        }
+        let targetKeepBothJPEGDir = existingMirroredJPEGsDir
+            ?? mirroredJPEGsDir
+            ?? PathMirrorService.localJPEGDirectory(for: canonicalShoot)
 
         let relativePath: String
         if let editingRoot {
@@ -74,6 +82,8 @@ public struct BatchExecutionEngine: Sendable {
         var jpegsToMiscCompressed = 0
         var rawsToMiscConverted = 0
         var jpegsToLocal = 0
+        var jpegsAlreadyMirroredKeepBoth = 0
+        var keepBothPairIDs: Set<String> = []
         var rawsStaying = 0
         var rawsToTrash = 0
         var jpegsToTrash = 0
@@ -206,20 +216,34 @@ public struct BatchExecutionEngine: Sendable {
                 }
 
             case .keepBoth:
+                keepBothPairIDs.insert(pair.id)
                 if pair.hasRAW {
                     rawsStaying += 1
                 }
                 if let jpegURL = pair.jpegURL {
-                    jpegsToLocal += 1
-                    operations.append(
-                        PlannedFileOperation(
-                            pairID: pair.id,
-                            pairBaseName: pair.baseName,
-                            flag: flag,
-                            sourceURL: jpegURL,
-                            kind: .moveToLocalJPEG(destinationDirectory: localJPEGDir)
+                    let alreadyInMirroredTree: Bool = {
+                        if let editingRoot {
+                            return PathMirrorService.isInsideMirroredJPEGsTree(jpegURL, editingRoot: editingRoot)
+                        }
+                        return PathMirrorService.isURL(jpegURL, insideDirectory: targetKeepBothJPEGDir)
+                    }()
+
+                    if alreadyInMirroredTree {
+                        // Already inside EDITING/jpegs/<relativePath>/ — no file move needed!
+                        jpegsAlreadyMirroredKeepBoth += 1
+                    } else {
+                        // Legacy JPEG directly inside the shoot folder — move into EDITING/jpegs/<relativePath>/
+                        jpegsToLocal += 1
+                        operations.append(
+                            PlannedFileOperation(
+                                pairID: pair.id,
+                                pairBaseName: pair.baseName,
+                                flag: flag,
+                                sourceURL: jpegURL,
+                                kind: .moveToLocalJPEG(destinationDirectory: targetKeepBothJPEGDir)
+                            )
                         )
-                    )
+                    }
                 }
 
             case .discard:
@@ -301,13 +325,15 @@ public struct BatchExecutionEngine: Sendable {
             relativePath: relativePath,
             finalDestinationDirectory: mirroredFinalDir,
             miscDestinationDirectory: mirroredMiscDir,
-            localJPEGDirectory: localJPEGDir,
+            localJPEGDirectory: targetKeepBothJPEGDir,
             stagedPairCount: stagedPairCount,
             jpegsMovingToFinalCount: jpegsToFinal,
             jpegsMovingToMiscUntouchedCount: jpegsToMiscUntouched,
             jpegsCompressingToMiscCount: jpegsToMiscCompressed,
             rawsConvertingToMiscCount: rawsToMiscConverted,
             jpegsMovingToLocalJPEGCount: jpegsToLocal,
+            jpegsAlreadyMirroredKeepBothCount: jpegsAlreadyMirroredKeepBoth,
+            keepBothPairIDs: keepBothPairIDs,
             rawsStayingCount: rawsStaying,
             rawsMovingToTrashCount: rawsToTrash,
             jpegsMovingToTrashCount: jpegsToTrash,
@@ -322,6 +348,7 @@ public struct BatchExecutionEngine: Sendable {
     public func execute(
         plan: ExecutionPlan,
         decisions: [String: CullFlag],
+        existingConfirmedKeepBoth: Set<String> = [],
         conflictStrategy: ConflictResolutionStrategy,
         editingRoot: URL? = nil,
         lensCorrectionEnabled: Bool = true,
@@ -615,19 +642,51 @@ public struct BatchExecutionEngine: Sendable {
                 )
             )
 
-            let stateRemoved: Bool
-            if failures.isEmpty && skippedCount == 0 {
-                persistence.removeStateFile(in: plan.shootFolder)
-                stateRemoved = true
-            } else {
-                let remaining = decisions.filter { incompletePairIDs.contains($0.key) }
-                try? persistence.save(decisions: remaining, in: plan.shootFolder)
-                stateRemoved = remaining.isEmpty
+            // Compute updated confirmed `Keep Both` set persisted across sessions:
+            // - Keep previously confirmed pairs unless they were successfully acted on by another flag in this batch.
+            // - Add newly executed `Keep Both` pairs that had zero errors/skips.
+            var updatedConfirmedKeepBoth = existingConfirmedKeepBoth
+            for (pairID, flag) in decisions where !incompletePairIDs.contains(pairID) {
+                if flag == .keepBoth {
+                    updatedConfirmedKeepBoth.insert(pairID)
+                } else {
+                    updatedConfirmedKeepBoth.remove(pairID)
+                }
+            }
+            let newlyConfirmedKeepBoth = plan.keepBothPairIDs.filter { !incompletePairIDs.contains($0) }
+            for pid in newlyConfirmedKeepBoth {
+                updatedConfirmedKeepBoth.insert(pid)
             }
 
-            // V3 Post-Execution Folder Housekeeping:
-            // 1. Delete empty editing folder (via macOS Trash) if zero images remain in it and its local JPEG/ subfolder.
-            // 2. Otherwise, if enabled and all staged operations succeeded, append/increment pass counter (`1P`, `2P`, ...).
+            // Prune empty mirrored `EDITING/jpegs/<relativePath>/` directory (and empty intermediate parents,
+            // never deleting `EDITING/jpegs/` itself).
+            if let editingRoot {
+                let jpegsRoot = PathMirrorService.mirroredJPEGsRoot(for: editingRoot)
+                if let resolvedExisting = PathMirrorService.resolveExistingMirroredJPEGsDirectory(
+                    editingRoot: editingRoot,
+                    shootFolder: plan.shootFolder
+                ) {
+                    PathMirrorService.pruneEmptyMirroredJPEGsDirectories(
+                        startingAt: resolvedExisting,
+                        jpegsRoot: jpegsRoot
+                    )
+                }
+                if let exactMirrored = try? PathMirrorService.mirroredJPEGsDirectory(
+                    editingRoot: editingRoot,
+                    shootFolder: plan.shootFolder
+                ) {
+                    PathMirrorService.pruneEmptyMirroredJPEGsDirectories(
+                        startingAt: exactMirrored,
+                        jpegsRoot: jpegsRoot
+                    )
+                }
+            }
+
+            // V3.1 Post-Execution Folder Housekeeping:
+            // 1. Delete empty editing folder (via macOS Trash) if zero images remain across BOTH
+            //    `EDITING/<relativePath>/` AND `EDITING/jpegs/<relativePath>/` (and legacy `JPEG/`).
+            // 2. Otherwise, if enabled and all staged operations succeeded, append/increment pass counter (`1P`, `2P`, ...),
+            //    renaming any non-empty mirrored `EDITING/jpegs/<relativePath>/` folder in lockstep.
             var renamedFolderURL: URL?
             var deletedEmptyFolder = false
             var folderPostNote: String?
@@ -639,14 +698,16 @@ public struct BatchExecutionEngine: Sendable {
             }()
 
             if failures.isEmpty && skippedCount == 0 && !isEditingRootItself {
-                let remainingInFolder = (try? FolderScanner().scan(shootFolder: plan.shootFolder)) ?? []
-                let remainingInLocalJPEG: [PhotoPair] = {
-                    guard fm.fileExists(atPath: plan.localJPEGDirectory.path) else { return [] }
-                    return (try? FolderScanner().scan(shootFolder: plan.localJPEGDirectory)) ?? []
+                let remainingPairs = (try? FolderScanner().scan(shootFolder: plan.shootFolder, editingRoot: editingRoot)) ?? []
+                let legacyLocalJPEGDir = PathMirrorService.localJPEGDirectory(for: plan.shootFolder)
+                let remainingInLegacyJPEG: [PhotoPair] = {
+                    guard fm.fileExists(atPath: legacyLocalJPEGDir.path) else { return [] }
+                    return (try? FolderScanner().scan(shootFolder: legacyLocalJPEGDir)) ?? []
                 }()
-                let hasRemainingImages = !remainingInFolder.isEmpty || !remainingInLocalJPEG.isEmpty
+                let hasRemainingImages = !remainingPairs.isEmpty || !remainingInLegacyJPEG.isEmpty
 
                 if !hasRemainingImages && deleteEmptyEditingFolder {
+                    persistence.removeStateFile(in: plan.shootFolder)
                     do {
                         var trashedURL: NSURL?
                         try fm.trashItem(at: plan.shootFolder, resultingItemURL: &trashedURL)
@@ -665,14 +726,59 @@ public struct BatchExecutionEngine: Sendable {
                     if fm.fileExists(atPath: targetFolderURL.path) {
                         folderPostNote = "Pass counter rename skipped because \"\(nextName)\" already exists."
                     } else {
+                        let oldMirroredJPEGDir = editingRoot.flatMap {
+                            PathMirrorService.resolveExistingMirroredJPEGsDirectory(
+                                editingRoot: $0,
+                                shootFolder: plan.shootFolder
+                            )
+                        }
                         do {
                             try fm.moveItem(at: plan.shootFolder, to: targetFolderURL)
                             renamedFolderURL = targetFolderURL
                             folderPostNote = "Folder updated to \"\(nextName)\" after completing culling pass."
+
+                            // Rename mirrored `EDITING/jpegs/<relativePath>/` in lockstep if it still exists
+                            if let editingRoot,
+                               let oldMirrored = oldMirroredJPEGDir,
+                               fm.fileExists(atPath: oldMirrored.path),
+                               let newMirrored = try? PathMirrorService.mirroredJPEGsDirectory(
+                                   editingRoot: editingRoot,
+                                   shootFolder: targetFolderURL
+                               ),
+                               !fm.fileExists(atPath: newMirrored.path) {
+                                let newParent = newMirrored.deletingLastPathComponent()
+                                if !fm.fileExists(atPath: newParent.path) {
+                                    try? fm.createDirectory(at: newParent, withIntermediateDirectories: true)
+                                }
+                                try? fm.moveItem(at: oldMirrored, to: newMirrored)
+                            }
                         } catch {
                             folderPostNote = "Could not rename folder to \"\(nextName)\": \(error.localizedDescription)"
                         }
                     }
+                }
+            }
+
+            // Persist or clean up `.cull_state.json` inside the active (possibly renamed) shoot folder
+            let stateRemoved: Bool
+            if deletedEmptyFolder {
+                stateRemoved = true
+            } else {
+                let targetStateFolder = renamedFolderURL ?? plan.shootFolder
+                let remainingDecisions: [String: CullFlag] = (failures.isEmpty && skippedCount == 0)
+                    ? [:]
+                    : decisions.filter { incompletePairIDs.contains($0.key) }
+
+                if remainingDecisions.isEmpty && updatedConfirmedKeepBoth.isEmpty {
+                    persistence.removeStateFile(in: targetStateFolder)
+                    stateRemoved = true
+                } else {
+                    try? persistence.save(
+                        decisions: remainingDecisions,
+                        confirmedKeepBoth: updatedConfirmedKeepBoth,
+                        in: targetStateFolder
+                    )
+                    stateRemoved = false
                 }
             }
 
@@ -682,6 +788,7 @@ public struct BatchExecutionEngine: Sendable {
                 compressedToMiscCount: compressedToMisc,
                 convertedRAWToMiscCount: convertedRAWToMisc,
                 movedToLocalJPEGCount: movedToLocalJPEG,
+                confirmedKeepBothCount: newlyConfirmedKeepBoth.count,
                 movedToTrashCount: movedToTrash,
                 rawsKeptInPlaceCount: plan.rawsStayingCount,
                 skippedCount: skippedCount,

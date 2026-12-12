@@ -8,7 +8,7 @@ public struct FolderSetupSheet: View {
     public let editingRoot: URL?
     public let finalRoot: URL?
     public let currentShootFolder: URL?
-    public let candidateShootFolders: [URL]
+    public let candidateShootFolders: [ShootFolderSummary]
     public let appearanceMode: AppAppearanceMode
     public let onSelectEditingRoot: (URL) -> Void
     public let onSelectFinalRoot: (URL) -> Void
@@ -20,7 +20,7 @@ public struct FolderSetupSheet: View {
         editingRoot: URL?,
         finalRoot: URL?,
         currentShootFolder: URL?,
-        candidateShootFolders: [URL],
+        candidateShootFolders: [ShootFolderSummary],
         appearanceMode: AppAppearanceMode = .dark,
         onSelectEditingRoot: @escaping (URL) -> Void,
         onSelectFinalRoot: @escaping (URL) -> Void,
@@ -36,13 +36,13 @@ public struct FolderSetupSheet: View {
         self.onOpenShootFolder = onOpenShootFolder
     }
 
-    private var filteredFolders: [URL] {
+    private var filteredFolders: [ShootFolderSummary] {
         guard !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return candidateShootFolders
         }
         let needle = searchText.lowercased()
-        return candidateShootFolders.filter { url in
-            relativeLabel(for: url).lowercased().contains(needle)
+        return candidateShootFolders.filter { summary in
+            summary.relativePath.lowercased().contains(needle)
         }
     }
 
@@ -135,6 +135,9 @@ public struct FolderSetupSheet: View {
                     Text("Shoot Folders inside Editing Root")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(CullTheme.primaryText)
+                    Text("· Green = 0 JPEGs remaining")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color(red: 138.0 / 255.0, green: 204.0 / 255.0, blue: 158.0 / 255.0))
                     Spacer()
                     Button {
                         if let picked = pickDirectory(
@@ -174,36 +177,82 @@ public struct FolderSetupSheet: View {
                                     .foregroundStyle(CullTheme.mutedText)
                                     .padding(12)
                             } else {
-                                ForEach(filteredFolders, id: \.self) { folderURL in
+                                ForEach(filteredFolders) { summary in
+                                    let folderURL = summary.url
                                     let isSelected = currentShootFolder.map {
                                         PathMirrorService.canonicalDirectoryURL($0) == PathMirrorService.canonicalDirectoryURL(folderURL)
                                     } ?? false
+                                    let pastelSage = Color(red: 138.0 / 255.0, green: 204.0 / 255.0, blue: 158.0 / 255.0)
+                                    let zeroJPEGs = summary.hasZeroJPEGs
 
                                     Button {
                                         onOpenShootFolder(folderURL)
                                         dismiss()
                                     } label: {
                                         HStack(spacing: 8) {
-                                            Image(systemName: "folder")
+                                            Image(systemName: zeroJPEGs ? "checkmark.circle.fill" : "folder")
                                                 .font(.system(size: 12))
-                                                .foregroundStyle(isSelected ? CullTheme.primaryText : CullTheme.secondaryText)
-                                            Text(relativeLabel(for: folderURL))
-                                                .font(.system(size: 12, design: .monospaced))
+                                                .foregroundStyle(zeroJPEGs ? pastelSage : (isSelected ? CullTheme.primaryText : CullTheme.secondaryText))
+
+                                            Text(summary.relativePath)
+                                                .font(.system(size: 12, weight: isSelected ? .semibold : .regular, design: .monospaced))
                                                 .foregroundStyle(CullTheme.primaryText)
                                                 .lineLimit(1)
                                                 .truncationMode(.middle)
-                                            Spacer()
-                                            if isSelected {
-                                                Text("Open")
-                                                    .font(.system(size: 10, weight: .semibold))
-                                                    .foregroundStyle(CullTheme.secondaryText)
+
+                                            Spacer(minLength: 8)
+
+                                            // Exact RAW & JPEG count badges
+                                            HStack(spacing: 5) {
+                                                Text("\(summary.rawCount) RAW")
+                                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                                    .foregroundStyle(summary.rawCount > 0 ? CullTheme.primaryText : CullTheme.mutedText)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(
+                                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                            .fill(CullTheme.elevatedSurface)
+                                                    )
+
+                                                Text("\(summary.jpegCount) JPG")
+                                                    .font(.system(size: 10, weight: zeroJPEGs ? .semibold : .medium, design: .monospaced))
+                                                    .foregroundStyle(zeroJPEGs ? pastelSage : CullTheme.primaryText)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(
+                                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                            .fill(zeroJPEGs ? pastelSage.opacity(0.18) : CullTheme.elevatedSurface)
+                                                            .overlay(
+                                                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                                    .stroke(zeroJPEGs ? pastelSage.opacity(0.45) : Color.clear, lineWidth: 0.75)
+                                                            )
+                                                    )
+
+                                                if isSelected {
+                                                    Text("Open")
+                                                        .font(.system(size: 9.5, weight: .semibold))
+                                                        .foregroundStyle(CullTheme.secondaryText)
+                                                }
                                             }
                                         }
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 6)
                                         .background(
                                             RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                .fill(isSelected ? CullTheme.controlActive : Color.clear)
+                                                .fill(
+                                                    isSelected
+                                                        ? (zeroJPEGs ? pastelSage.opacity(0.22) : CullTheme.controlActive)
+                                                        : (zeroJPEGs ? pastelSage.opacity(0.11) : Color.clear)
+                                                )
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                        .stroke(
+                                                            zeroJPEGs
+                                                                ? pastelSage.opacity(isSelected ? 0.55 : 0.30)
+                                                                : (isSelected ? CullTheme.strongBorder : Color.clear),
+                                                            lineWidth: 1
+                                                        )
+                                                )
                                         )
                                         .contentShape(Rectangle())
                                     }
@@ -213,7 +262,7 @@ public struct FolderSetupSheet: View {
                         }
                         .padding(4)
                     }
-                    .frame(height: 170)
+                    .frame(height: 210)
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(CullTheme.canvasBackground)
@@ -261,12 +310,6 @@ public struct FolderSetupSheet: View {
                         .stroke(CullTheme.hairlineBorder, lineWidth: 1)
                 )
         )
-    }
-
-    private func relativeLabel(for folder: URL) -> String {
-        guard let editingRoot else { return folder.lastPathComponent }
-        let rel = PathMirrorService.relativePath(from: editingRoot, to: folder) ?? folder.lastPathComponent
-        return rel.isEmpty ? editingRoot.lastPathComponent : rel
     }
 
     private func pickDirectory(title: String, startingAt directory: URL?) -> URL? {

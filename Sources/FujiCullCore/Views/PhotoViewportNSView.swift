@@ -80,9 +80,6 @@ public final class PhotoViewportNSView: NSView {
     private let jpegImageLayer = CALayer()
     private let dividerShadowLayer = CALayer()
     private let dividerLineLayer = CALayer()
-    private let dividerHandleLayer = CALayer()
-    private let dividerGripBar1 = CALayer()
-    private let dividerGripBar2 = CALayer()
 
     private var trackingAreaRef: NSTrackingArea?
 
@@ -112,29 +109,12 @@ public final class PhotoViewportNSView: NSView {
         jpegClipContainerLayer.addSublayer(jpegImageLayer)
 
         dividerShadowLayer.backgroundColor = NSColor(white: 0.0, alpha: 0.55).cgColor
-        dividerLineLayer.backgroundColor = NSColor(white: 0.92, alpha: 0.88).cgColor
-
-        dividerHandleLayer.backgroundColor = NSColor(srgbRed: 38.0 / 255.0, green: 38.0 / 255.0, blue: 38.0 / 255.0, alpha: 0.92).cgColor
-        dividerHandleLayer.borderColor = NSColor(white: 0.85, alpha: 0.75).cgColor
-        dividerHandleLayer.borderWidth = 1.0
-        dividerHandleLayer.cornerRadius = 12.0
-        dividerHandleLayer.shadowColor = NSColor.black.cgColor
-        dividerHandleLayer.shadowOpacity = 0.45
-        dividerHandleLayer.shadowRadius = 4.0
-        dividerHandleLayer.shadowOffset = CGSize(width: 0, height: 1)
-
-        dividerGripBar1.backgroundColor = NSColor(white: 0.88, alpha: 0.9).cgColor
-        dividerGripBar1.cornerRadius = 0.75
-        dividerGripBar2.backgroundColor = NSColor(white: 0.88, alpha: 0.9).cgColor
-        dividerGripBar2.cornerRadius = 0.75
-        dividerHandleLayer.addSublayer(dividerGripBar1)
-        dividerHandleLayer.addSublayer(dividerGripBar2)
+        dividerLineLayer.backgroundColor = NSColor(white: 0.94, alpha: 0.92).cgColor
 
         layer?.addSublayer(rawImageLayer)
         layer?.addSublayer(jpegClipContainerLayer)
         layer?.addSublayer(dividerShadowLayer)
         layer?.addSublayer(dividerLineLayer)
-        layer?.addSublayer(dividerHandleLayer)
     }
 
     private func configureImageLayer(_ imageLayer: CALayer) {
@@ -242,7 +222,6 @@ public final class PhotoViewportNSView: NSView {
         rawImageLayer.contentsScale = scale
         jpegImageLayer.contentsScale = scale
         dividerLineLayer.contentsScale = scale
-        dividerHandleLayer.contentsScale = scale
 
         if let primary = primaryDecoded {
             let fit = ViewportTransform.fitScale(
@@ -273,7 +252,6 @@ public final class PhotoViewportNSView: NSView {
             jpegImageLayer.contents = nil
             dividerShadowLayer.isHidden = true
             dividerLineLayer.isHidden = true
-            dividerHandleLayer.isHidden = true
 
         case .wipe(let rawDecoded, let jpegDecoded, let orientation, let fraction):
             let clampedFraction = min(max(fraction, 0.02), 0.98)
@@ -328,22 +306,9 @@ public final class PhotoViewportNSView: NSView {
 
                 dividerShadowLayer.isHidden = false
                 dividerLineLayer.isHidden = false
-                dividerHandleLayer.isHidden = false
 
                 dividerShadowLayer.frame = CGRect(x: splitX - 1.5, y: 0, width: 3.0, height: viewSize.height)
                 dividerLineLayer.frame = CGRect(x: splitX - 0.5, y: 0, width: 1.0, height: viewSize.height)
-
-                let handleW: CGFloat = 24
-                let handleH: CGFloat = 40
-                dividerHandleLayer.frame = CGRect(
-                    x: splitX - handleW * 0.5,
-                    y: viewSize.height * 0.5 - handleH * 0.5,
-                    width: handleW,
-                    height: handleH
-                )
-                dividerHandleLayer.cornerRadius = 12
-                dividerGripBar1.frame = CGRect(x: 8.5, y: 12, width: 1.5, height: 16)
-                dividerGripBar2.frame = CGRect(x: 14.0, y: 12, width: 1.5, height: 16)
 
             case .vertical:
                 let splitY = round(viewSize.height * clampedFraction)
@@ -357,22 +322,9 @@ public final class PhotoViewportNSView: NSView {
 
                 dividerShadowLayer.isHidden = false
                 dividerLineLayer.isHidden = false
-                dividerHandleLayer.isHidden = false
 
                 dividerShadowLayer.frame = CGRect(x: 0, y: splitY - 1.5, width: viewSize.width, height: 3.0)
                 dividerLineLayer.frame = CGRect(x: 0, y: splitY - 0.5, width: viewSize.width, height: 1.0)
-
-                let handleW: CGFloat = 40
-                let handleH: CGFloat = 24
-                dividerHandleLayer.frame = CGRect(
-                    x: viewSize.width * 0.5 - handleW * 0.5,
-                    y: splitY - handleH * 0.5,
-                    width: handleW,
-                    height: handleH
-                )
-                dividerHandleLayer.cornerRadius = 12
-                dividerGripBar1.frame = CGRect(x: 12, y: 8.5, width: 16, height: 1.5)
-                dividerGripBar2.frame = CGRect(x: 12, y: 14.0, width: 16, height: 1.5)
             }
         }
     }
@@ -382,7 +334,8 @@ public final class PhotoViewportNSView: NSView {
     private func isPointNearWipeDivider(_ point: CGPoint) -> Bool {
         guard case .wipe(_, _, let orientation, let fraction) = content else { return false }
         let clamped = min(max(fraction, 0.02), 0.98)
-        let hitSlop: CGFloat = 14.0
+        // Generous invisible 20pt drag hitbox (±10pt around the thin 1pt divider line)
+        let hitSlop: CGFloat = 10.0
         switch orientation {
         case .horizontal:
             return abs(point.x - (bounds.width * clamped)) <= hitSlop

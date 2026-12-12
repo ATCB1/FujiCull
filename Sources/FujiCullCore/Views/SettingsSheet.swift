@@ -41,6 +41,7 @@ public struct SettingsSheet: View {
                     folderAutomationSection
                     cullingBehaviourSection
                     burstAndMiscSection
+                    importFileNamingSection
                     importerSection
                     previewCacheSection
                 }
@@ -318,7 +319,84 @@ public struct SettingsSheet: View {
         }
     }
 
-    // MARK: - 5. SD Card Importer
+    // MARK: - 5. Import File Naming (Chronological Auto-Renaming)
+
+    private var importFileNamingSection: some View {
+        let livePreview = ImportNamingEngine.previewExample(
+            folderName: "2026-12-10 - London Trip",
+            sampleCount: 42,
+            mode: viewModel.importRenameMode,
+            zeroPad: viewModel.importZeroPadNumbers
+        )
+
+        return settingsCard(title: "Import File Naming", icon: "textformat.123") {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Rename Mode")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(CullTheme.primaryText)
+                        Text("Sorts selected pairs chronologically within each shoot folder and assigns matching sequential names to RAW + JPEG pairs.")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(CullTheme.secondaryText)
+                    }
+                    Spacer()
+                    Picker(
+                        "Rename Mode",
+                        selection: Binding(
+                            get: { viewModel.importRenameMode },
+                            set: { viewModel.setImportRenameMode($0) }
+                        )
+                    ) {
+                        ForEach(ImportRenameMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 230)
+                }
+
+                Divider().overlay(CullTheme.hairlineBorder)
+
+                toggleRow(
+                    title: "Zero-Pad Sequence Numbers",
+                    subtitle: "Pads sequential numbers cleanly based on shoot count (e.g., 001 instead of 1). Disabled by default.",
+                    isOn: Binding(
+                        get: { viewModel.importZeroPadNumbers },
+                        set: { viewModel.setImportZeroPadNumbers($0) }
+                    )
+                )
+                .disabled(viewModel.importRenameMode == .keepOriginal)
+                .opacity(viewModel.importRenameMode == .keepOriginal ? 0.45 : 1.0)
+
+                Divider().overlay(CullTheme.hairlineBorder)
+
+                HStack(spacing: 8) {
+                    Text("Live Preview:")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(CullTheme.secondaryText)
+                    Text(livePreview)
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(CullTheme.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(CullTheme.surfaceBackground)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                        )
+                )
+            }
+        }
+    }
+
+    // MARK: - 6. SD Card Importer
 
     private var importerSection: some View {
         settingsCard(title: "SD Card Importer", icon: "sdcard") {

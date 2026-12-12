@@ -26,6 +26,7 @@ public final class FinalLibraryViewModel: ObservableObject {
     @Published public var lightboxTransform: ViewportTransform = .fit
     @Published public var lightboxMetadata: PhotoMetadata?
     @Published public var showLightboxInspector: Bool = true
+    @Published public var isFilmstripVisible: Bool = true
 
     public let imagePipeline: ImageCachePipeline
     private let scanner: FinalLibraryScanner
@@ -233,6 +234,16 @@ public final class FinalLibraryViewModel: ObservableObject {
               let idx = list.firstIndex(where: { $0.id == id }),
               idx + 1 < list.count else { return }
         openLightbox(for: list[idx + 1])
+    }
+
+    public func toggleFilmstrip() {
+        isFilmstripVisible.toggle()
+    }
+
+    public func openFirstFilteredInLightboxIfNeeded() {
+        if lightboxItemID == nil, let first = filteredItems.first {
+            openLightbox(for: first)
+        }
     }
 
     public func revealInFinder(_ url: URL) {

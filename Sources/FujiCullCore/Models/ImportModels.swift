@@ -64,18 +64,169 @@ public struct ImportPhotoItem: Identifiable, Hashable, Sendable {
 }
 
 public enum ImportDateFilterMode: String, CaseIterable, Identifiable, Sendable {
-    case scrollBuckets
-    case singleDate
-    case customRange
+    case dateRoller
+    case dateRange
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .scrollBuckets: return "Scroll Ranges"
-        case .singleDate: return "Single Date"
-        case .customRange: return "Date Range"
+        case .dateRoller: return "Date Roller"
+        case .dateRange: return "Date Range"
         }
+    }
+}
+
+public enum ImportRenameMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case numberFirst
+    case folderNameFirst
+    case keepOriginal
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .numberFirst: return "Number First (1 - Folder Name)"
+        case .folderNameFirst: return "Folder Name First (Folder Name - 1)"
+        case .keepOriginal: return "Keep Original Filename"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .numberFirst: return "Number First"
+        case .folderNameFirst: return "Folder Name First"
+        case .keepOriginal: return "Keep Original"
+        }
+    }
+}
+
+/// Chronological auto-renaming & sequence detection helpers for SD Card Imports.
+public struct ImportNamingEngine: Sendable {
+    public init() {}
+
+    /// Sorts pairs chronologically by EXIF capture timestamp ascending,
+    /// tie-breaking deterministically by original filename using natural sort (`localizedStandardCompare`).
+    public static func sortChronologically(_ items: [ImportPhotoItem]) -> [ImportPhotoItem] {
+        items.sorted { lhs, rhs in
+            if lhs.captureDate != rhs.captureDate {
+                return lhs.captureDate < rhs.captureDate
+            }
+            let cmp = lhs.baseName.localizedStandardCompare(rhs.baseName)
+            if cmp != .orderedSame {
+                return cmp == .orderedAscending
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
+    /// Scans existing image files in BOTH `rawDirectory` (`EDITING/<folderName>/`) and
+    /// `jpegDirectory` (`EDITING/jpegs/<folderName>/`) to detect the highest existing leading or trailing
+    /// sequence number so subsequent imports continue cleanly from `max + 1`.
+    public static func highestExistingSequenceNumber(
+        folderName: String,
+        rawDirectory: URL,
+        jpegDirectory: URL
+    ) -> Int {
+        var maxNum = 0
+        let fm = FileManager.default
+        let directories = [rawDirectory, jpegDirectory]
+
+        for dir in directories {
+            guard let contents = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                continue
+            }
+
+            for url in contents {
+                guard SupportedMediaExtensions.isAllowedImageURL(url) else { continue }
+                let stem = url.deletingPathExtension().lastPathComponent
+                if let seq = extractSequenceNumber(fromStem: stem, folderName: folderName) {
+                    maxNum = max(maxNum, seq)
+                }
+            }
+        }
+        return maxNum
+    }
+
+    /// Extracts a sequence number from either `<num> - <folder>` or `<folder> - <num>` (with optional zero-padding).
+    public static func extractSequenceNumber(fromStem stem: String, folderName: String) -> Int? {
+        let trimmed = stem.trimmingCharacters(in: .whitespaces)
+        // Leading pattern: e.g. "12 - 2026-12-10" or "012 - 2026-12-10 - London"
+        if let range = trimmed.range(of: #"^(\d+)\s*-\s*(.+)$"#, options: .regularExpression) {
+            let matched = String(trimmed[range])
+            if let dashIdx = matched.firstIndex(of: "-") {
+                let numPart = matched[..<dashIdx].trimmingCharacters(in: .whitespaces)
+                let restPart = matched[matched.index(after: dashIdx)...].trimmingCharacters(in: .whitespaces)
+                if restPart.caseInsensitiveCompare(folderName) == .orderedSame || !restPart.isEmpty,
+                   let value = Int(numPart), value > 0 {
+                    return value
+                }
+            }
+        }
+
+        // Trailing pattern: e.g. "2026-12-10 - 12" or "2026-12-10 - London - 012"
+        if let range = trimmed.range(of: #"^(.+?)\s*-\s*(\d+)$"#, options: .regularExpression) {
+            let matched = String(trimmed[range])
+            if let dashIdx = matched.lastIndex(of: "-") {
+                let prefixPart = matched[..<dashIdx].trimmingCharacters(in: .whitespaces)
+                let numPart = matched[matched.index(after: dashIdx)...].trimmingCharacters(in: .whitespaces)
+                if prefixPart.caseInsensitiveCompare(folderName) == .orderedSame || !prefixPart.isEmpty,
+                   let value = Int(numPart), value > 0 {
+                    return value
+                }
+            }
+        }
+
+        return nil
+    }
+
+    /// Formats the target base filename (without extension) for one imported pair.
+    public static func formattedBaseName(
+        sequenceNumber: Int,
+        maxSequenceInFolder: Int,
+        folderName: String,
+        originalBaseName: String,
+        mode: ImportRenameMode,
+        zeroPad: Bool
+    ) -> String {
+        switch mode {
+        case .keepOriginal:
+            return originalBaseName
+        case .numberFirst:
+            let numStr = formatNumber(sequenceNumber, maxSequence: maxSequenceInFolder, zeroPad: zeroPad)
+            return "\(numStr) - \(folderName)"
+        case .folderNameFirst:
+            let numStr = formatNumber(sequenceNumber, maxSequence: maxSequenceInFolder, zeroPad: zeroPad)
+            return "\(folderName) - \(numStr)"
+        }
+    }
+
+    public static func formatNumber(_ number: Int, maxSequence: Int, zeroPad: Bool) -> String {
+        guard zeroPad else { return "\(number)" }
+        let width = max(3, String(max(1, maxSequence)).count)
+        return String(format: "%0*d", width, number)
+    }
+
+    /// Generates a concise live example filename reflecting the active naming settings.
+    public static func previewExample(
+        folderName: String,
+        sampleCount: Int = 42,
+        mode: ImportRenameMode,
+        zeroPad: Bool
+    ) -> String {
+        let base = formattedBaseName(
+            sequenceNumber: 1,
+            maxSequenceInFolder: max(1, sampleCount),
+            folderName: folderName,
+            originalBaseName: "DSCF0332",
+            mode: mode,
+            zeroPad: zeroPad
+        )
+        return "\(base).RAF / .JPG"
     }
 }
 

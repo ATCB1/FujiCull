@@ -1,13 +1,9 @@
 import Foundation
 
 /// Detects mounted removable SD cards containing a `DCIM` directory and recursively scans
-/// supported photo files (pairing RAW+JPEG while completely ignoring all video files).
+/// strictly allowlisted photo files (`raf`, `cr2`, `cr3`, `arw`, `nef`, `dng`, `jpg`, `jpeg`),
+/// pairing RAW+JPEG while never surfacing videos, sidecars, or any other non-image files.
 public struct SDCardScanner: Sendable {
-    /// Explicitly excluded video & sidecar extensions (in addition to positive allow-listing of photo formats).
-    public static let ignoredVideoExtensions: Set<String> = [
-        "mov", "mp4", "m4v", "avi", "mts", "m2ts", "mkv", "mpg", "mpeg", "wmv", "insv", "lrv", "thm"
-    ]
-
     private let metadataParser: MetadataParser
 
     public init(metadataParser: MetadataParser = MetadataParser()) {
@@ -116,15 +112,14 @@ public struct SDCardScanner: Sendable {
             if fileName.hasPrefix(".") { continue }
 
             let values = try? url.resourceValues(forKeys: Set(keys))
-            if values?.isHidden == true || values?.isDirectory == true || values?.isRegularFile == false {
+            if values?.isHidden == true || values?.isDirectory == true || values?.isRegularFile != true {
                 continue
             }
 
-            let ext = url.pathExtension.lowercased()
-            guard !ext.isEmpty else { continue }
-            // Strictly ignore all video files & unsupported formats
-            if Self.ignoredVideoExtensions.contains(ext) { continue }
+            // Strict case-insensitive image allowlist ONLY (never relies on a video blocklist).
+            guard SupportedMediaExtensions.isAllowedImageURL(url) else { continue }
 
+            let ext = url.pathExtension.lowercased()
             let isRAW = SupportedMediaExtensions.isRAW(ext)
             let isJPEG = SupportedMediaExtensions.isJPEG(ext)
             guard isRAW || isJPEG else { continue }

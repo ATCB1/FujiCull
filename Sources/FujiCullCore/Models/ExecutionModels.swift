@@ -54,8 +54,8 @@ public struct PlannedFileOperation: Identifiable, Hashable, Sendable {
             return "Move untouched \(sourceURL.lastPathComponent) → \(dir.path)/"
         case .convertRAWToMisc(let dir, let outputFileName):
             return "Convert RAW \(sourceURL.lastPathComponent) → \(dir.path)/\(outputFileName) (3–4 MB JPEG)"
-        case .moveToLocalJPEG:
-            return "Move \(sourceURL.lastPathComponent) → JPEG/"
+        case .moveToLocalJPEG(let dir):
+            return "Move legacy \(sourceURL.lastPathComponent) → \(dir.path)/"
         case .moveToTrash:
             return "Move \(sourceURL.lastPathComponent) → macOS Trash"
         }
@@ -122,6 +122,10 @@ public struct ExecutionPlan: Sendable {
     public let jpegsCompressingToMiscCount: Int
     public let rawsConvertingToMiscCount: Int
     public let jpegsMovingToLocalJPEGCount: Int
+    /// Count of `Keep Both` pairs whose JPEGs are already inside `EDITING/jpegs/<relativePath>/` (no file move required).
+    public let jpegsAlreadyMirroredKeepBothCount: Int
+    /// Pair IDs staged as `Keep Both` that will be persisted as confirmed in `.cull_state.json`.
+    public let keepBothPairIDs: Set<String>
     public let rawsStayingCount: Int
     public let rawsMovingToTrashCount: Int
     public let jpegsMovingToTrashCount: Int
@@ -159,6 +163,8 @@ public struct ExecutionPlan: Sendable {
         jpegsCompressingToMiscCount: Int,
         rawsConvertingToMiscCount: Int,
         jpegsMovingToLocalJPEGCount: Int,
+        jpegsAlreadyMirroredKeepBothCount: Int = 0,
+        keepBothPairIDs: Set<String> = [],
         rawsStayingCount: Int,
         rawsMovingToTrashCount: Int,
         jpegsMovingToTrashCount: Int,
@@ -177,6 +183,8 @@ public struct ExecutionPlan: Sendable {
         self.jpegsCompressingToMiscCount = jpegsCompressingToMiscCount
         self.rawsConvertingToMiscCount = rawsConvertingToMiscCount
         self.jpegsMovingToLocalJPEGCount = jpegsMovingToLocalJPEGCount
+        self.jpegsAlreadyMirroredKeepBothCount = jpegsAlreadyMirroredKeepBothCount
+        self.keepBothPairIDs = keepBothPairIDs
         self.rawsStayingCount = rawsStayingCount
         self.rawsMovingToTrashCount = rawsMovingToTrashCount
         self.jpegsMovingToTrashCount = jpegsMovingToTrashCount
@@ -223,6 +231,7 @@ public struct BatchExecutionResult: Sendable {
     public let compressedToMiscCount: Int
     public let convertedRAWToMiscCount: Int
     public let movedToLocalJPEGCount: Int
+    public let confirmedKeepBothCount: Int
     public let movedToTrashCount: Int
     public let rawsKeptInPlaceCount: Int
     public let skippedCount: Int
@@ -246,6 +255,7 @@ public struct BatchExecutionResult: Sendable {
         compressedToMiscCount: Int,
         convertedRAWToMiscCount: Int,
         movedToLocalJPEGCount: Int,
+        confirmedKeepBothCount: Int = 0,
         movedToTrashCount: Int,
         rawsKeptInPlaceCount: Int,
         skippedCount: Int,
@@ -261,6 +271,7 @@ public struct BatchExecutionResult: Sendable {
         self.compressedToMiscCount = compressedToMiscCount
         self.convertedRAWToMiscCount = convertedRAWToMiscCount
         self.movedToLocalJPEGCount = movedToLocalJPEGCount
+        self.confirmedKeepBothCount = confirmedKeepBothCount
         self.movedToTrashCount = movedToTrashCount
         self.rawsKeptInPlaceCount = rawsKeptInPlaceCount
         self.skippedCount = skippedCount

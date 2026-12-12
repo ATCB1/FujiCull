@@ -9,12 +9,27 @@ public enum SupportedMediaExtensions {
     public static let jpegPriorityOrder: [String] = ["jpg", "jpeg"]
     public static let jpegExtensions: Set<String> = Set(jpegPriorityOrder)
 
+    /// Strict case-insensitive allowlist of every supported image extension (RAW + JPEG).
+    /// Non-image files (`.MOV`, `.MP4`, `.M4V`, `.AVI`, `.MTS`, `.THM`, `.XMP`, etc.) are never allowed.
+    public static let allowedImageExtensions: Set<String> = rawExtensions.union(jpegExtensions)
+
     public static func isRAW(_ ext: String) -> Bool {
         rawExtensions.contains(ext.lowercased())
     }
 
     public static func isJPEG(_ ext: String) -> Bool {
         jpegExtensions.contains(ext.lowercased())
+    }
+
+    public static func isAllowedImageExtension(_ ext: String) -> Bool {
+        guard !ext.isEmpty else { return false }
+        return allowedImageExtensions.contains(ext.lowercased())
+    }
+
+    public static func isAllowedImageURL(_ url: URL) -> Bool {
+        let name = url.lastPathComponent
+        guard !name.isEmpty, !name.hasPrefix(".") else { return false }
+        return isAllowedImageExtension(url.pathExtension)
     }
 
     public static func rawPriority(for ext: String) -> Int {

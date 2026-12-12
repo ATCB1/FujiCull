@@ -26,7 +26,7 @@ public struct TopToolbarView: View {
                         systemImage: "sdcard",
                         isActive: false
                     ) {
-                        viewModel.showImportSheet = true
+                        viewModel.requestOpenImportWindow()
                     }
                     .help("Import photos from SD Card or Folder into EDITING/ (⌘I)")
 
@@ -110,7 +110,8 @@ public struct TopToolbarView: View {
                                         .truncationMode(.tail)
 
                                     if let flag = viewModel.currentFlag {
-                                        Text(flag.shortLabel)
+                                        let isConfirmed = viewModel.isConfirmedKeepBoth(pair.id)
+                                        Text(isConfirmed ? "BOTH ✓" : flag.shortLabel)
                                             .font(.system(size: 8.5, weight: .bold, design: .rounded))
                                             .foregroundStyle(Color.white)
                                             .lineLimit(1)
@@ -119,7 +120,7 @@ public struct TopToolbarView: View {
                                             .padding(.vertical, 1)
                                             .background(
                                                 RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                                    .fill(flag.badgeColor.opacity(0.9))
+                                                    .fill(flag.badgeColor.opacity(isConfirmed ? 0.78 : 0.9))
                                             )
                                     }
                                 }
@@ -363,6 +364,17 @@ public struct TopToolbarView: View {
                         .disabled(viewModel.pendingActionCount == 0 || viewModel.currentShootFolder == nil)
                         .help("Review & Execute every staged file operation before touching disk")
                     }
+
+                    // Two-Tier Full-Screen Controls (available in BOTH Cull and Library views)
+                    iconButton("arrow.up.left.and.arrow.down.right", isActive: viewModel.isMaximizedViewer) {
+                        viewModel.toggleMaximizeViewer()
+                    }
+                    .help("Maximize Viewer in App — hides toolbar, inspector & filmstrip (F)")
+
+                    iconButton("macwindow.on.rectangle", isActive: viewModel.isSystemFullScreen) {
+                        viewModel.toggleSystemFullScreen()
+                    }
+                    .help("Full Screen on Mac — edge-to-edge native full screen (⇧F or ⌃⌘F)")
 
                     iconButton("gearshape") {
                         viewModel.showSettingsSheet = true

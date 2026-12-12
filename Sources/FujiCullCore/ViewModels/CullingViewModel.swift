@@ -10,13 +10,16 @@ public final class CullingViewModel: ObservableObject {
     @Published public var finalRoot: URL?
     @Published public var currentShootFolder: URL?
     @Published public var candidateShootFolders: [URL] = []
+    @Published public var candidateShootSummaries: [ShootFolderSummary] = []
 
     // MARK: - Scanned Pairs & Selection
     @Published public var pairs: [PhotoPair] = []
     @Published public var selectedPairID: String?
 
-    // MARK: - Staged Flagging, Filtering & Undo
+    // MARK: - Staged Flagging, Confirmed Keep Both, Filtering & Undo
     @Published public var decisions: [String: CullFlag] = [:]
+    /// Pair IDs whose `Keep Both` decision was previously executed and persisted in `.cull_state.json`.
+    @Published public var confirmedKeepBothIDs: Set<String> = []
     @Published public var activeFilter: FilmstripFilter = .all
     @Published public var autoAdvanceOnFlag: Bool = true
     @Published public var isFilmstripExpanded: Bool = true
@@ -59,6 +62,21 @@ public final class CullingViewModel: ObservableObject {
     @Published public var previewCacheMaxGB: Int = 2
     @Published public var importScrollSpanDays: Int = 3
     @Published public var isLibraryMode: Bool = false
+
+    // MARK: - V3.1 Import Naming, Importer UI & Two-Tier Full-Screen Modes
+    @Published public var importRenameMode: ImportRenameMode = .numberFirst
+    @Published public var importZeroPadNumbers: Bool = false
+    @Published public var importThumbnailWidth: Double = 160.0
+    /// Tier 1 Full-Screen: hides top toolbar, inspector, and bottom filmstrip inside the FujiCull window (`F`).
+    @Published public var isMaximizedViewer: Bool = false
+    /// Tier 2 Full-Screen: native macOS full-screen (`NSWindow.toggleFullScreen`) with all chrome hidden (`⇧F` / `⌃⌘F`).
+    @Published public var isSystemFullScreen: Bool = false
+    /// Incremented whenever the user requests opening/focusing the resizable SD Card Importer window.
+    @Published public var importWindowRequestCounter: Int = 0
+
+    public var isFullCanvasChromeHidden: Bool {
+        isMaximizedViewer || isSystemFullScreen
+    }
 
     // MARK: - Phase 2: Gallery View & Burst Grouping
     @Published public var isGalleryMode: Bool = false
@@ -115,6 +133,10 @@ public final class CullingViewModel: ObservableObject {
     private var hudDismissTask: Task<Void, Never>?
     private var metadataCache: [String: PhotoMetadata] = [:]
     private var keyMonitor: Any?
+    private weak var primaryWindow: NSWindow?
+    private var enterFullScreenObserver: NSObjectProtocol?
+    private var exitFullScreenObserver: NSObjectProtocol?
+    private var pendingSystemFullScreenRequest: Bool = false
 
     public init(
         bookmarkStore: BookmarkStore = BookmarkStore(),
@@ -147,6 +169,9 @@ public final class CullingViewModel: ObservableObject {
         self.miscMaxFileSizeMB = bookmarkStore.miscMaxFileSizeMB
         self.previewCacheMaxGB = bookmarkStore.previewCacheMaxGB
         self.importScrollSpanDays = bookmarkStore.importScrollSpanDays
+        self.importRenameMode = bookmarkStore.importRenameMode
+        self.importZeroPadNumbers = bookmarkStore.importZeroPadNumbers
+        self.importThumbnailWidth = bookmarkStore.importThumbnailWidth
 
         switch bookmarkStore.defaultLaunchView {
         case .split:
@@ -182,7 +207,7 @@ public final class CullingViewModel: ObservableObject {
 
         if let savedShoot = bookmarkStore.loadLastShootFolder(),
            let root = self.editingRoot,
-           PathMirrorService.isInsideEditingRoot(savedShoot, editingRoot: root) {
+           PathMirrorService.isValidShootFolder(savedShoot, editingRoot: root) {
             openShootFolder(savedShoot, showErrorOnFailure: false)
         }
     }
@@ -224,7 +249,7 @@ public final class CullingViewModel: ObservableObject {
     public var filteredPairs: [PhotoPair] {
         if activeFilter == .all { return pairs }
         return pairs.filter { pair in
-            activeFilter.matches(flag: decisions[pair.id])
+            activeFilter.matches(flag: flag(for: pair))
         }
     }
 
@@ -245,7 +270,8 @@ public final class CullingViewModel: ObservableObject {
 
     public var currentFlag: CullFlag? {
         guard let selectedPairID else { return nil }
-        return decisions[selectedPairID]
+        if let staged = decisions[selectedPairID] { return staged }
+        return confirmedKeepBothIDs.contains(selectedPairID) ? .keepBoth : nil
     }
 
     public var pendingActionCount: Int { decisions.count }
@@ -258,8 +284,13 @@ public final class CullingViewModel: ObservableObject {
         return "\(Int(round(activeTransform.scale * 100)))%"
     }
 
+    public func isConfirmedKeepBoth(_ pairID: String) -> Bool {
+        decisions[pairID] == nil && confirmedKeepBothIDs.contains(pairID)
+    }
+
     public func flag(for pair: PhotoPair) -> CullFlag? {
-        decisions[pair.id]
+        if let staged = decisions[pair.id] { return staged }
+        return confirmedKeepBothIDs.contains(pair.id) ? .keepBoth : nil
     }
 
     public func count(for flag: CullFlag) -> Int {
@@ -273,7 +304,9 @@ public final class CullingViewModel: ObservableObject {
         case .all:
             return pairs.count
         case .unreviewed:
-            return pairs.count - decisions.count
+            return pairs.reduce(into: 0) { count, pair in
+                if flag(for: pair) == nil { count += 1 }
+            }
         case .keepRAW:
             return count(for: CullFlag.keepRAW)
         case .keepJPEG:
@@ -283,7 +316,9 @@ public final class CullingViewModel: ObservableObject {
         case .keepRAWMisc:
             return count(for: CullFlag.keepRAWMisc)
         case .keepBoth:
-            return count(for: CullFlag.keepBoth)
+            return pairs.reduce(into: 0) { count, pair in
+                if flag(for: pair) == .keepBoth { count += 1 }
+            }
         case .discard:
             return count(for: CullFlag.discard)
         }
@@ -378,6 +413,112 @@ public final class CullingViewModel: ObservableObject {
         let clamped = min(max(days, 1), 30)
         importScrollSpanDays = clamped
         bookmarkStore.importScrollSpanDays = clamped
+    }
+
+    public func setImportRenameMode(_ mode: ImportRenameMode) {
+        importRenameMode = mode
+        bookmarkStore.importRenameMode = mode
+    }
+
+    public func setImportZeroPadNumbers(_ enabled: Bool) {
+        importZeroPadNumbers = enabled
+        bookmarkStore.importZeroPadNumbers = enabled
+    }
+
+    public func setImportThumbnailWidth(_ width: Double) {
+        let clamped = min(max(width, 100), 320)
+        importThumbnailWidth = clamped
+        bookmarkStore.importThumbnailWidth = clamped
+    }
+
+    public func requestOpenImportWindow() {
+        importWindowRequestCounter += 1
+    }
+
+    // MARK: - V3.1 Two-Tier Full-Screen Controls (App-Relative Maximize & Native macOS Full-Screen)
+
+    public func registerPrimaryWindow(_ window: NSWindow) {
+        guard primaryWindow !== window else { return }
+        if let obs = enterFullScreenObserver { NotificationCenter.default.removeObserver(obs) }
+        if let obs = exitFullScreenObserver { NotificationCenter.default.removeObserver(obs) }
+        primaryWindow = window
+        isSystemFullScreen = window.styleMask.contains(.fullScreen)
+
+        enterFullScreenObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didEnterFullScreenNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.pendingSystemFullScreenRequest {
+                    self.pendingSystemFullScreenRequest = false
+                }
+                self.isSystemFullScreen = true
+            }
+        }
+
+        exitFullScreenObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didExitFullScreenNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.pendingSystemFullScreenRequest = false
+                self.isSystemFullScreen = false
+                self.isMaximizedViewer = false
+            }
+        }
+    }
+
+    /// Tier 1: Maximize viewer canvas inside the FujiCull window (`F`) — hides toolbar, inspector & filmstrip.
+    public func toggleMaximizeViewer() {
+        if isSystemFullScreen {
+            // If currently in native macOS full-screen, pressing F exits full-screen cleanly back to normal chrome
+            toggleSystemFullScreen()
+            return
+        }
+        if isLibraryMode && !isMaximizedViewer {
+            libraryViewModel.openFirstFilteredInLightboxIfNeeded()
+        }
+        isMaximizedViewer.toggle()
+        showHUD(isMaximizedViewer ? "Maximized View (F or Esc to exit)" : "Restored Chrome")
+    }
+
+    /// Tier 2: Enter/exit native macOS full-screen (`⇧F` / `⌃⌘F`) AND hide all app chrome edge-to-edge.
+    public func toggleSystemFullScreen() {
+        guard let window = primaryWindow ?? NSApp?.mainWindow ?? NSApp?.keyWindow else {
+            toggleMaximizeViewer()
+            return
+        }
+        let currentlyNativeFS = window.styleMask.contains(.fullScreen)
+        if currentlyNativeFS {
+            pendingSystemFullScreenRequest = false
+            isSystemFullScreen = false
+            isMaximizedViewer = false
+            window.toggleFullScreen(nil)
+        } else {
+            if isLibraryMode {
+                libraryViewModel.openFirstFilteredInLightboxIfNeeded()
+            }
+            pendingSystemFullScreenRequest = true
+            isSystemFullScreen = true
+            window.toggleFullScreen(nil)
+        }
+    }
+
+    /// Restores UI chrome from either Maximize Viewer or System Full-Screen cleanly.
+    public func exitAnyFullScreenMode() {
+        if isSystemFullScreen {
+            if let window = primaryWindow ?? NSApp?.mainWindow, window.styleMask.contains(.fullScreen) {
+                window.toggleFullScreen(nil)
+            }
+            isSystemFullScreen = false
+            isMaximizedViewer = false
+        } else if isMaximizedViewer {
+            isMaximizedViewer = false
+        }
     }
 
     public func toggleLibraryMode() {
@@ -662,7 +803,7 @@ public final class CullingViewModel: ObservableObject {
         refreshCandidateShootFolders()
 
         if let currentShootFolder,
-           !PathMirrorService.isInsideEditingRoot(currentShootFolder, editingRoot: canonical) {
+           !PathMirrorService.isValidShootFolder(currentShootFolder, editingRoot: canonical) {
             closeCurrentShootFolder()
         }
     }
@@ -679,9 +820,12 @@ public final class CullingViewModel: ObservableObject {
     public func refreshCandidateShootFolders() {
         guard let editingRoot else {
             candidateShootFolders = []
+            candidateShootSummaries = []
             return
         }
-        candidateShootFolders = scanner.listCandidateShootFolders(inside: editingRoot)
+        let summaries = scanner.listCandidateShootFolderSummaries(inside: editingRoot)
+        candidateShootSummaries = summaries
+        candidateShootFolders = summaries.map(\.url)
     }
 
     public func promptAndOpenShootFolder() {
@@ -704,6 +848,15 @@ public final class CullingViewModel: ObservableObject {
         let canonical = PathMirrorService.canonicalDirectoryURL(folderURL)
 
         if let editingRoot {
+            if PathMirrorService.isInsideMirroredJPEGsTree(canonical, editingRoot: editingRoot) {
+                if showErrorOnFailure {
+                    alertMessage = PathMirrorError.shootFolderInsideMirroredJPEGs(
+                        shoot: canonical,
+                        editingRoot: editingRoot
+                    ).localizedDescription
+                }
+                return
+            }
             guard PathMirrorService.isInsideEditingRoot(canonical, editingRoot: editingRoot) else {
                 if showErrorOnFailure {
                     alertMessage = PathMirrorError.shootFolderOutsideEditingRoot(
@@ -717,8 +870,8 @@ public final class CullingViewModel: ObservableObject {
 
         do {
             cancelBuildingPreviews()
-            let scanned = try scanner.scan(shootFolder: canonical)
-            let restoredDecisions = statePersistence.load(from: canonical, validPairs: scanned)
+            let scanned = try scanner.scan(shootFolder: canonical, editingRoot: editingRoot)
+            let restoredState = statePersistence.loadState(from: canonical, validPairs: scanned)
 
             imagePipeline.clearMemoryCaches()
             metadataCache.removeAll()
@@ -726,7 +879,8 @@ public final class CullingViewModel: ObservableObject {
             currentShootFolder = canonical
             bookmarkStore.saveLastShootFolder(canonical)
             pairs = scanned
-            decisions = restoredDecisions
+            decisions = restoredState.decisions
+            confirmedKeepBothIDs = restoredState.confirmedKeepBoth
             activeFilter = .all
             undoStack.removeAll()
             redoStack.removeAll()
@@ -737,8 +891,15 @@ public final class CullingViewModel: ObservableObject {
             startBurstScanForCurrentFolder()
             refreshCandidateShootFolders()
 
-            if !restoredDecisions.isEmpty {
-                showHUD("Restored \(restoredDecisions.count) staged flag\(restoredDecisions.count == 1 ? "" : "s")")
+            if !restoredState.decisions.isEmpty || !restoredState.confirmedKeepBoth.isEmpty {
+                var parts: [String] = []
+                if !restoredState.decisions.isEmpty {
+                    parts.append("\(restoredState.decisions.count) staged")
+                }
+                if !restoredState.confirmedKeepBoth.isEmpty {
+                    parts.append("\(restoredState.confirmedKeepBoth.count) kept")
+                }
+                showHUD("Restored \(parts.joined(separator: " · "))")
             }
         } catch {
             if showErrorOnFailure {
@@ -753,13 +914,14 @@ public final class CullingViewModel: ObservableObject {
         let previousIndex = currentAllIndex ?? 0
         do {
             cancelBuildingPreviews()
-            let scanned = try scanner.scan(shootFolder: currentShootFolder)
-            let restoredDecisions = statePersistence.load(from: currentShootFolder, validPairs: scanned)
+            let scanned = try scanner.scan(shootFolder: currentShootFolder, editingRoot: editingRoot)
+            let restoredState = statePersistence.loadState(from: currentShootFolder, validPairs: scanned)
 
             imagePipeline.clearMemoryCaches()
             metadataCache.removeAll()
             pairs = scanned
-            decisions = restoredDecisions
+            decisions = restoredState.decisions
+            confirmedKeepBothIDs = restoredState.confirmedKeepBoth
             undoStack.removeAll()
             redoStack.removeAll()
 
@@ -778,6 +940,7 @@ public final class CullingViewModel: ObservableObject {
             loadImagesForCurrentPair()
             loadMetadataForCurrentPair()
             startBurstScanForCurrentFolder()
+            refreshCandidateShootFolders()
         } catch {
             alertMessage = "Failed to refresh folder: \(error.localizedDescription)"
         }
@@ -796,6 +959,7 @@ public final class CullingViewModel: ObservableObject {
         currentShootFolder = nil
         pairs = []
         decisions = [:]
+        confirmedKeepBothIDs = []
         undoStack.removeAll()
         redoStack.removeAll()
         activeFilter = .all
@@ -848,9 +1012,29 @@ public final class CullingViewModel: ObservableObject {
         let indexBefore = visibleBefore.firstIndex(where: { $0.id == pair.id })
 
         let previousFlag = decisions[pair.id]
-        if previousFlag != flag {
+        let previousConfirmed = confirmedKeepBothIDs.contains(pair.id)
+
+        // If already confirmed Keep Both in EDITING/jpegs/ and user presses 3 again, keep it cleanly confirmed
+        if flag == .keepBoth && previousConfirmed && previousFlag == nil {
+            showHUD("\(pair.baseName) → Already Kept (Both)")
+            if autoAdvanceOnFlag {
+                advanceAfterFlagging(flaggedID: pair.id, visibleBefore: visibleBefore, indexBefore: indexBefore)
+            }
+            return
+        }
+
+        if previousFlag != flag || previousConfirmed {
             decisions[pair.id] = flag
-            undoStack.append(FlagUndoRecord(pairID: pair.id, previousFlag: previousFlag, newFlag: flag))
+            confirmedKeepBothIDs.remove(pair.id)
+            undoStack.append(
+                FlagUndoRecord(
+                    pairID: pair.id,
+                    previousFlag: previousFlag,
+                    newFlag: flag,
+                    previousWasConfirmedKeepBoth: previousConfirmed,
+                    newWasConfirmedKeepBoth: false
+                )
+            )
             redoStack.removeAll()
             persistDecisions()
         }
@@ -871,13 +1055,23 @@ public final class CullingViewModel: ObservableObject {
     public func clearCurrentFlag() {
         guard let pair = currentPair else { return }
         let previousFlag = decisions[pair.id]
-        guard previousFlag != nil else {
+        let previousConfirmed = confirmedKeepBothIDs.contains(pair.id)
+        guard previousFlag != nil || previousConfirmed else {
             showHUD("\(pair.baseName) is already Unreviewed")
             return
         }
 
         decisions.removeValue(forKey: pair.id)
-        undoStack.append(FlagUndoRecord(pairID: pair.id, previousFlag: previousFlag, newFlag: nil))
+        confirmedKeepBothIDs.remove(pair.id)
+        undoStack.append(
+            FlagUndoRecord(
+                pairID: pair.id,
+                previousFlag: previousFlag,
+                newFlag: nil,
+                previousWasConfirmedKeepBoth: previousConfirmed,
+                newWasConfirmedKeepBoth: false
+            )
+        )
         redoStack.removeAll()
         persistDecisions()
         showHUD("\(pair.baseName) → Unreviewed")
@@ -892,6 +1086,11 @@ public final class CullingViewModel: ObservableObject {
         } else {
             decisions.removeValue(forKey: record.pairID)
         }
+        if record.previousWasConfirmedKeepBoth {
+            confirmedKeepBothIDs.insert(record.pairID)
+        } else {
+            confirmedKeepBothIDs.remove(record.pairID)
+        }
         redoStack.append(record)
         persistDecisions()
 
@@ -903,7 +1102,7 @@ public final class CullingViewModel: ObservableObject {
         }
 
         let name = pairs.first(where: { $0.id == record.pairID })?.baseName ?? record.pairID
-        let label = record.previousFlag?.title ?? "Unreviewed"
+        let label = record.previousFlag?.title ?? (record.previousWasConfirmedKeepBoth ? "Keep Both (Kept)" : "Unreviewed")
         showHUD("Undo: \(name) → \(label)")
     }
 
@@ -914,6 +1113,11 @@ public final class CullingViewModel: ObservableObject {
             decisions[record.pairID] = next
         } else {
             decisions.removeValue(forKey: record.pairID)
+        }
+        if record.newWasConfirmedKeepBoth {
+            confirmedKeepBothIDs.insert(record.pairID)
+        } else {
+            confirmedKeepBothIDs.remove(record.pairID)
         }
         undoStack.append(record)
         persistDecisions()
@@ -926,7 +1130,7 @@ public final class CullingViewModel: ObservableObject {
         }
 
         let name = pairs.first(where: { $0.id == record.pairID })?.baseName ?? record.pairID
-        let label = record.newFlag?.title ?? "Unreviewed"
+        let label = record.newFlag?.title ?? (record.newWasConfirmedKeepBoth ? "Keep Both (Kept)" : "Unreviewed")
         showHUD("Redo: \(name) → \(label)")
     }
 
@@ -954,7 +1158,11 @@ public final class CullingViewModel: ObservableObject {
     private func persistDecisions() {
         guard let currentShootFolder else { return }
         do {
-            try statePersistence.save(decisions: decisions, in: currentShootFolder)
+            try statePersistence.save(
+                decisions: decisions,
+                confirmedKeepBoth: confirmedKeepBothIDs,
+                in: currentShootFolder
+            )
         } catch {
             alertMessage = "Could not save .cull_state.json: \(error.localizedDescription)"
         }
@@ -990,6 +1198,7 @@ public final class CullingViewModel: ObservableObject {
         executionResult = nil
 
         let currentDecisions = decisions
+        let currentConfirmedKeepBoth = confirmedKeepBothIDs
         let engine = executionEngine
         let editingRootSnapshot = editingRoot
         let lensFlag = lensCorrectionEnabled
@@ -1002,6 +1211,7 @@ public final class CullingViewModel: ObservableObject {
             let result = await engine.execute(
                 plan: plan,
                 decisions: currentDecisions,
+                existingConfirmedKeepBoth: currentConfirmedKeepBoth,
                 conflictStrategy: conflictStrategy,
                 editingRoot: editingRootSnapshot,
                 lensCorrectionEnabled: lensFlag,
@@ -1530,10 +1740,21 @@ public final class CullingViewModel: ObservableObject {
         modifiers: NSEvent.ModifierFlags,
         characters: String?
     ) -> Bool {
-        if showFolderSetupSheet || showReviewSheet || showSettingsSheet || showImportSheet { return false }
-        if NSApp.keyWindow?.attachedSheet != nil { return false }
-        if let responder = NSApp.keyWindow?.firstResponder,
+        if showFolderSetupSheet || showReviewSheet || showSettingsSheet { return false }
+        // Ignore key events meant for secondary windows (such as the resizable SD Card Importer window)
+        if let primary = primaryWindow, let keyWin = NSApp?.keyWindow, keyWin !== primary { return false }
+        if NSApp?.keyWindow?.attachedSheet != nil { return false }
+        if let responder = NSApp?.keyWindow?.firstResponder,
            responder is NSTextView || responder is NSTextField {
+            return false
+        }
+
+        // Cmd+Ctrl+F -> Native macOS Full-Screen (Tier 2) in both Cull and Library modes
+        if modifiers.contains(.command) && modifiers.contains(.control) && !modifiers.contains(.option) {
+            if characters?.lowercased() == "f" {
+                toggleSystemFullScreen()
+                return true
+            }
             return false
         }
 
@@ -1557,14 +1778,42 @@ public final class CullingViewModel: ObservableObject {
             return false
         }
 
-        // In Final Photo Library mode, support Lightbox navigation (Esc, Left/Right, I) and avoid firing culling keys
+        // Escape: first exit any full-screen/maximized mode; otherwise close Library Lightbox
+        if keyCode == 53 {
+            if isSystemFullScreen || isMaximizedViewer {
+                exitAnyFullScreenMode()
+                return true
+            }
+            if isLibraryMode && libraryViewModel.lightboxItemID != nil {
+                libraryViewModel.closeLightbox()
+                return true
+            }
+            return false
+        }
+
+        // Shift+F -> Native macOS Full-Screen (Tier 2); F -> Maximize Viewer in App (Tier 1)
+        if characters?.lowercased() == "f" {
+            if modifiers.contains(.shift) {
+                toggleSystemFullScreen()
+            } else {
+                toggleMaximizeViewer()
+            }
+            return true
+        }
+
+        // B -> Toggle Bottom Filmstrip in BOTH Cull and Library modes
+        if characters?.lowercased() == "b" && !modifiers.contains(.shift) {
+            if isLibraryMode {
+                libraryViewModel.toggleFilmstrip()
+            } else {
+                toggleFilmstrip()
+            }
+            return true
+        }
+
+        // In Final Photo Library mode, support Lightbox navigation (Left/Right, I, Z, +/-) without firing culling keys
         if isLibraryMode {
             switch keyCode {
-            case 53: // Escape closes lightbox
-                if libraryViewModel.lightboxItemID != nil {
-                    libraryViewModel.closeLightbox()
-                    return true
-                }
             case 123: // Left Arrow in lightbox
                 if libraryViewModel.lightboxItemID != nil {
                     libraryViewModel.selectPreviousLightbox()
@@ -1581,6 +1830,10 @@ public final class CullingViewModel: ObservableObject {
             if let ch = characters?.lowercased() {
                 if ch == "i" && libraryViewModel.lightboxItemID != nil {
                     libraryViewModel.showLightboxInspector.toggle()
+                    return true
+                }
+                if ch == "z" && libraryViewModel.lightboxItemID != nil {
+                    libraryViewModel.lightboxTransform = libraryViewModel.lightboxTransform.isFitToView ? .oneToOne : .fit
                     return true
                 }
                 if ch == "?" {
@@ -1688,9 +1941,6 @@ public final class CullingViewModel: ObservableObject {
             return true
         case "-", "_":
             zoomOut()
-            return true
-        case "f":
-            toggleFilmstrip()
             return true
         case "?":
             showShortcutsPopover.toggle()

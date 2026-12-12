@@ -14,15 +14,17 @@ public struct FinalLibraryView: View {
     }
 
     public var body: some View {
+        let hideChrome = mainVM.isFullCanvasChromeHidden
+
         ZStack {
             mainVM.canvasBackgroundColor
 
             if mainVM.finalRoot == nil {
                 unconfiguredFinalRootView
             } else if let lightboxItem = libraryVM.currentLightboxItem {
-                lightboxOverlay(item: lightboxItem)
+                lightboxOverlay(item: lightboxItem, hideChrome: hideChrome)
             } else {
-                libraryGridContent
+                libraryGridContent(hideChrome: hideChrome)
             }
         }
         .onAppear {
@@ -35,13 +37,15 @@ public struct FinalLibraryView: View {
 
     // MARK: - Main Chronological Grid View
 
-    private var libraryGridContent: some View {
+    private func libraryGridContent(hideChrome: Bool) -> some View {
         VStack(spacing: 0) {
-            filterControlBar
+            if !hideChrome {
+                filterControlBar
 
-            Rectangle()
-                .fill(CullTheme.hairlineBorder)
-                .frame(height: 1)
+                Rectangle()
+                    .fill(CullTheme.hairlineBorder)
+                    .frame(height: 1)
+            }
 
             if libraryVM.isScanning && libraryVM.allItems.isEmpty {
                 VStack(spacing: 12) {
@@ -143,6 +147,11 @@ public struct FinalLibraryView: View {
                         .padding(.vertical, 16)
                     }
                 }
+            }
+
+            // Optional collapsible bottom filmstrip in Library View (toggled via Filmstrip button or B)
+            if !hideChrome && libraryVM.isFilmstripVisible && !libraryVM.filteredItems.isEmpty {
+                libraryFilmstripView
             }
         }
     }
@@ -317,6 +326,31 @@ public struct FinalLibraryView: View {
                         .foregroundStyle(CullTheme.secondaryText)
                 }
 
+                // Filmstrip Toggle Button (matches Cull view filmstrip controls)
+                Button {
+                    libraryVM.toggleFilmstrip()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: libraryVM.isFilmstripVisible ? "rectangle.bottomthird.inset.filled" : "rectangle")
+                            .font(.system(size: 10))
+                        Text("Filmstrip")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(libraryVM.isFilmstripVisible ? CullTheme.primaryText : CullTheme.secondaryText)
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(libraryVM.isFilmstripVisible ? CullTheme.controlActive : CullTheme.elevatedSurface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(libraryVM.isFilmstripVisible ? CullTheme.strongBorder : CullTheme.hairlineBorder, lineWidth: 1)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Toggle Bottom Filmstrip (B)")
+
                 // Refresh Library
                 Button {
                     libraryVM.refresh(finalRoot: mainVM.finalRoot)
@@ -345,101 +379,123 @@ public struct FinalLibraryView: View {
 
     // MARK: - Full-Size Lightbox Inspector
 
-    private func lightboxOverlay(item: LibraryPhotoItem) -> some View {
+    private func lightboxOverlay(item: LibraryPhotoItem, hideChrome: Bool) -> some View {
         VStack(spacing: 0) {
-            // Lightbox Top Bar
-            HStack(spacing: 10) {
-                Button {
-                    libraryVM.closeLightbox()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text("Back to Library")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(CullTheme.primaryText)
-                    .padding(.horizontal, 9)
-                    .frame(height: 26)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(CullTheme.elevatedSurface)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .stroke(CullTheme.hairlineBorder, lineWidth: 1)
-                            )
-                    )
-                }
-                .buttonStyle(.plain)
-
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 6) {
-                        Text(item.fileName)
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(CullTheme.primaryText)
-                        if item.isMisc {
-                            Text("MISC")
-                                .font(.system(size: 9, weight: .bold, design: .rounded))
-                                .foregroundStyle(Color.white)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .background(RoundedRectangle(cornerRadius: 3).fill(CullFlag.keepJPEGMisc.badgeColor))
+            if !hideChrome {
+                // Lightbox Top Bar
+                HStack(spacing: 10) {
+                    Button {
+                        libraryVM.closeLightbox()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("Back to Library")
+                                .font(.system(size: 11, weight: .medium))
                         }
-                    }
-                    Text("\(item.shootFolderLabel) · \(PhotoMetadata.formatBytes(item.fileSizeBytes))")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(CullTheme.secondaryText)
-                }
-
-                Spacer()
-
-                HStack(spacing: 4) {
-                    Button {
-                        libraryVM.selectPreviousLightbox()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .frame(width: 26, height: 26)
-                            .background(RoundedRectangle(cornerRadius: 5).fill(CullTheme.elevatedSurface))
+                        .foregroundStyle(CullTheme.primaryText)
+                        .padding(.horizontal, 9)
+                        .frame(height: 26)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(CullTheme.elevatedSurface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                                )
+                        )
                     }
                     .buttonStyle(.plain)
 
-                    Button {
-                        libraryVM.selectNextLightbox()
-                    } label: {
-                        Image(systemName: "chevron.right")
-                            .frame(width: 26, height: 26)
-                            .background(RoundedRectangle(cornerRadius: 5).fill(CullTheme.elevatedSurface))
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 6) {
+                            Text(item.fileName)
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(CullTheme.primaryText)
+                            if item.isMisc {
+                                Text("MISC")
+                                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                                    .foregroundStyle(Color.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(RoundedRectangle(cornerRadius: 3).fill(CullFlag.keepJPEGMisc.badgeColor))
+                            }
+                        }
+                        Text("\(item.shootFolderLabel) · \(PhotoMetadata.formatBytes(item.fileSizeBytes))")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(CullTheme.secondaryText)
                     }
-                    .buttonStyle(.plain)
-                }
 
-                Button {
-                    libraryVM.revealInFinder(item.url)
-                } label: {
-                    Label("Reveal in Finder", systemImage: "folder")
-                        .font(.system(size: 11))
-                }
-                .controlSize(.small)
+                    Spacer()
 
-                Button {
-                    libraryVM.showLightboxInspector.toggle()
-                } label: {
-                    Image(systemName: "info.circle")
-                        .foregroundStyle(libraryVM.showLightboxInspector ? CullTheme.primaryText : CullTheme.secondaryText)
-                        .frame(width: 26, height: 26)
+                    HStack(spacing: 4) {
+                        Button {
+                            libraryVM.selectPreviousLightbox()
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .frame(width: 26, height: 26)
+                                .background(RoundedRectangle(cornerRadius: 5).fill(CullTheme.elevatedSurface))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            libraryVM.selectNextLightbox()
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .frame(width: 26, height: 26)
+                                .background(RoundedRectangle(cornerRadius: 5).fill(CullTheme.elevatedSurface))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        libraryVM.toggleFilmstrip()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: libraryVM.isFilmstripVisible ? "rectangle.bottomthird.inset.filled" : "rectangle")
+                                .font(.system(size: 10))
+                            Text("Filmstrip")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(libraryVM.isFilmstripVisible ? CullTheme.primaryText : CullTheme.secondaryText)
+                        .padding(.horizontal, 8)
+                        .frame(height: 26)
                         .background(
                             RoundedRectangle(cornerRadius: 5)
-                                .fill(libraryVM.showLightboxInspector ? CullTheme.controlActive : CullTheme.elevatedSurface)
+                                .fill(libraryVM.isFilmstripVisible ? CullTheme.controlActive : CullTheme.elevatedSurface)
                         )
-                }
-                .buttonStyle(.plain)
-                .help("Toggle Metadata Inspector")
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(CullTheme.surfaceBackground)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Toggle Bottom Filmstrip (B)")
 
-            Rectangle().fill(CullTheme.hairlineBorder).frame(height: 1)
+                    Button {
+                        libraryVM.revealInFinder(item.url)
+                    } label: {
+                        Label("Reveal in Finder", systemImage: "folder")
+                            .font(.system(size: 11))
+                    }
+                    .controlSize(.small)
+
+                    Button {
+                        libraryVM.showLightboxInspector.toggle()
+                    } label: {
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(libraryVM.showLightboxInspector ? CullTheme.primaryText : CullTheme.secondaryText)
+                            .frame(width: 26, height: 26)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .fill(libraryVM.showLightboxInspector ? CullTheme.controlActive : CullTheme.elevatedSurface)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Toggle Metadata Inspector (I)")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(CullTheme.surfaceBackground)
+
+                Rectangle().fill(CullTheme.hairlineBorder).frame(height: 1)
+            }
 
             HStack(spacing: 0) {
                 ZStack {
@@ -458,7 +514,7 @@ public struct FinalLibraryView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if libraryVM.showLightboxInspector {
+                if !hideChrome && libraryVM.showLightboxInspector {
                     MetadataInspectorView(
                         pair: PhotoPair(
                             id: item.id,
@@ -477,7 +533,56 @@ public struct FinalLibraryView: View {
                     )
                 }
             }
+
+            if !hideChrome && libraryVM.isFilmstripVisible && !libraryVM.filteredItems.isEmpty {
+                libraryFilmstripView
+            }
         }
+    }
+
+    // MARK: - Collapsible Bottom Filmstrip for Library View
+
+    private var libraryFilmstripView: some View {
+        let items = libraryVM.filteredItems
+        return VStack(spacing: 0) {
+            Rectangle()
+                .fill(CullTheme.hairlineBorder)
+                .frame(height: 1)
+
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: true) {
+                    LazyHStack(spacing: 6) {
+                        ForEach(items) { item in
+                            LibraryFilmstripThumb(
+                                item: item,
+                                isSelected: libraryVM.lightboxItemID == item.id,
+                                imagePipeline: libraryVM.imagePipeline,
+                                onSelect: {
+                                    libraryVM.openLightbox(for: item)
+                                }
+                            )
+                            .id(item.id)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                }
+                .frame(height: 108)
+                .background(CullTheme.canvasBackground)
+                .onChange(of: libraryVM.lightboxItemID) { _, newID in
+                    guard let newID else { return }
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        proxy.scrollTo(newID, anchor: .center)
+                    }
+                }
+                .onAppear {
+                    if let currentID = libraryVM.lightboxItemID {
+                        proxy.scrollTo(currentID, anchor: .center)
+                    }
+                }
+            }
+        }
+        .background(CullTheme.surfaceBackground)
     }
 
     private var unconfiguredFinalRootView: some View {
@@ -597,5 +702,82 @@ private struct LibraryPhotoCard: View {
     private var resolvedThumb: CGImage? {
         if let thumb { return thumb }
         return imagePipeline.cachedThumbnail(for: item.url, maxPixelSize: requestPx)
+    }
+}
+
+private struct LibraryFilmstripThumb: View {
+    let item: LibraryPhotoItem
+    let isSelected: Bool
+    let imagePipeline: ImageCachePipeline
+    let onSelect: () -> Void
+
+    @ViewState private var thumb: CGImage?
+
+    var body: some View {
+        VStack(spacing: 3) {
+            ZStack {
+                CullTheme.surfaceBackground
+                if let cg = resolvedThumb {
+                    Image(decorative: cg, scale: 1.0)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 96, height: 66)
+                        .clipped()
+                } else {
+                    Image(systemName: "photo")
+                        .font(.system(size: 16, weight: .ultraLight))
+                        .foregroundStyle(CullTheme.mutedText)
+                }
+
+                if item.isMisc {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Text("MISC")
+                                .font(.system(size: 7.5, weight: .bold, design: .rounded))
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(RoundedRectangle(cornerRadius: 2.5).fill(CullFlag.keepJPEGMisc.badgeColor.opacity(0.92)))
+                        }
+                        Spacer()
+                    }
+                    .padding(3)
+                }
+            }
+            .frame(width: 96, height: 66)
+            .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                    .stroke(isSelected ? CullFlag.keepJPEG.badgeColor : CullTheme.hairlineBorder, lineWidth: isSelected ? 2 : 1)
+            )
+
+            Text(item.baseName)
+                .font(.system(size: 9, weight: isSelected ? .semibold : .regular, design: .monospaced))
+                .foregroundStyle(isSelected ? CullTheme.primaryText : CullTheme.secondaryText)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(width: 96)
+        }
+        .padding(3)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(isSelected ? CullTheme.elevatedSurface : Color.clear)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onSelect)
+        .task(id: item.url.path) {
+            if let cached = imagePipeline.cachedThumbnail(for: item.url, maxPixelSize: 220) {
+                thumb = cached
+                return
+            }
+            let loaded = await imagePipeline.loadThumbnail(for: item.url, maxPixelSize: 220)
+            if !Task.isCancelled { thumb = loaded }
+        }
+    }
+
+    private var resolvedThumb: CGImage? {
+        if let thumb { return thumb }
+        return imagePipeline.cachedThumbnail(for: item.url, maxPixelSize: 220)
     }
 }

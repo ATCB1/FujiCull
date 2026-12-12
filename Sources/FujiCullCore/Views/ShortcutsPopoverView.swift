@@ -16,7 +16,7 @@ public struct ShortcutsPopoverView: View {
             shortcutSection("Staged Flagging (No Disk Writes)", items: [
                 ("1", "Keep RAW Only (trash JPEG on execute)"),
                 ("2", "Keep JPEG Final (move to FINAL, trash RAW)"),
-                ("3", "Keep Both (JPEG → local JPEG/, keep RAW)"),
+                ("3", "Keep Both (keep RAW + mirrored EDITING/jpegs/ copy)"),
                 ("4", "Discard Shot (trash both RAW & JPEG)"),
                 ("5", "Keep JPEG Misc (3–4 MB smart export to misc/)"),
                 ("6", "Keep RAW Misc (convert RAW → 3–4 MB JPEG in misc/)"),
@@ -33,7 +33,9 @@ public struct ShortcutsPopoverView: View {
                 ("M", "Toggle Mirror / Sync Zoom & Pan"),
                 ("L", "Toggle Native RAW Lens Corrections"),
                 ("I", "Toggle EXIF & Fujifilm Metadata Inspector"),
-                ("F", "Collapse / Expand Filmstrip")
+                ("B", "Toggle Bottom Filmstrip (Cull & Library)"),
+                ("F", "Maximize Viewer in App (hides all chrome)"),
+                ("⇧F / ⌃⌘F", "Full Screen on Mac (native edge-to-edge)")
             ])
 
             shortcutSection("Navigation & Zoom", items: [
@@ -43,8 +45,8 @@ public struct ShortcutsPopoverView: View {
                 ("Pinch / ⌥+Scroll", "Smooth zoom toward cursor"),
                 ("Click-Drag / Scroll", "Pan when zoomed in"),
                 ("⌘L", "Switch between Culling & Final Photo Library"),
-                ("Esc", "Close Lightbox in Final Photo Library"),
-                ("⌘I", "Import from SD Card / Folder"),
+                ("Esc", "Exit Full Screen / Close Library Lightbox"),
+                ("⌘I", "Import from SD Card / Folder (Resizable Window)"),
                 ("⌘O / ⌘,", "Open shoot folder / Settings & Preferences")
             ])
         }

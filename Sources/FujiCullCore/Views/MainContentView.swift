@@ -1,106 +1,223 @@
+import AppKit
 import SwiftUI
 
+/// Registers the primary FujiCull `NSWindow` with `CullingViewModel` so Tier-2 native macOS
+/// full-screen (`toggleFullScreen`) and keyboard focus checks always target the main window.
+private struct PrimaryWindowTracker: NSViewRepresentable {
+    let onWindowResolved: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async { [weak view] in
+            if let window = view?.window {
+                onWindowResolved(window)
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async { [weak nsView] in
+            if let window = nsView?.window {
+                onWindowResolved(window)
+            }
+        }
+    }
+}
+
 public struct MainContentView: View {
+    @Environment(\.openWindow) private var openWindow
     @ObservedObject public var viewModel: CullingViewModel
+
+    @ViewState private var isHoveringFullScreenExitZone: Bool = false
+
+    public static let importerWindowID = "sd-card-importer"
 
     public init(viewModel: CullingViewModel) {
         self.viewModel = viewModel
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            TopToolbarView(viewModel: viewModel)
+        let hideChrome = viewModel.isFullCanvasChromeHidden
 
-            if viewModel.isLibraryMode {
-                FinalLibraryView(
-                    libraryVM: viewModel.libraryViewModel,
-                    mainVM: viewModel
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                HStack(spacing: 0) {
-                    ZStack {
-                        viewModel.canvasBackgroundColor
+        ZStack {
+            VStack(spacing: 0) {
+                if !hideChrome {
+                    TopToolbarView(viewModel: viewModel)
+                }
 
-                        if viewModel.currentShootFolder != nil && !viewModel.pairs.isEmpty && viewModel.isGalleryMode {
-                            GalleryView(viewModel: viewModel)
-                        } else if let pair = viewModel.currentPair {
-                            ViewerCanvasView(
-                                pair: pair,
-                                viewerMode: viewModel.viewerMode,
-                                splitOrientation: viewModel.splitOrientation,
-                                splitRatio: $viewModel.splitRatio,
-                                wipeFraction: $viewModel.wipeFraction,
-                                rawDecoded: viewModel.currentRAWDecoded,
-                                jpegDecoded: viewModel.currentJPEGDecoded,
-                                isLoadingRAW: viewModel.isLoadingRAW,
-                                isLoadingJPEG: viewModel.isLoadingJPEG,
-                                isUpgradingRAWFullRes: viewModel.isUpgradingRAWFullRes,
-                                isUpgradingJPEGFullRes: viewModel.isUpgradingJPEGFullRes,
-                                rawError: viewModel.rawLoadError,
-                                jpegError: viewModel.jpegLoadError,
-                                lensCorrectionEnabled: viewModel.lensCorrectionEnabled,
-                                canvasBackgroundColor: viewModel.canvasBackgroundColor,
-                                nsCanvasBackgroundColor: viewModel.nsCanvasBackgroundColor,
-                                rawTransform: viewModel.rawTransform,
-                                jpegTransform: viewModel.jpegTransform,
-                                isMirrorEnabled: viewModel.isMirrorZoomPanEnabled,
-                                onRAWTransformChange: { viewModel.updateRAWTransform($0) },
-                                onJPEGTransformChange: { viewModel.updateJPEGTransform($0) },
-                                onFitScaleMeasured: { viewModel.activeFitScale = $0 }
-                            )
-                        } else {
-                            emptyStateView
+                if viewModel.isLibraryMode {
+                    FinalLibraryView(
+                        libraryVM: viewModel.libraryViewModel,
+                        mainVM: viewModel
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    HStack(spacing: 0) {
+                        ZStack {
+                            viewModel.canvasBackgroundColor
+
+                            if viewModel.currentShootFolder != nil && !viewModel.pairs.isEmpty && viewModel.isGalleryMode {
+                                GalleryView(viewModel: viewModel)
+                            } else if let pair = viewModel.currentPair {
+                                ViewerCanvasView(
+                                    pair: pair,
+                                    viewerMode: viewModel.viewerMode,
+                                    splitOrientation: viewModel.splitOrientation,
+                                    splitRatio: $viewModel.splitRatio,
+                                    wipeFraction: $viewModel.wipeFraction,
+                                    rawDecoded: viewModel.currentRAWDecoded,
+                                    jpegDecoded: viewModel.currentJPEGDecoded,
+                                    isLoadingRAW: viewModel.isLoadingRAW,
+                                    isLoadingJPEG: viewModel.isLoadingJPEG,
+                                    isUpgradingRAWFullRes: viewModel.isUpgradingRAWFullRes,
+                                    isUpgradingJPEGFullRes: viewModel.isUpgradingJPEGFullRes,
+                                    rawError: viewModel.rawLoadError,
+                                    jpegError: viewModel.jpegLoadError,
+                                    lensCorrectionEnabled: viewModel.lensCorrectionEnabled,
+                                    canvasBackgroundColor: viewModel.canvasBackgroundColor,
+                                    nsCanvasBackgroundColor: viewModel.nsCanvasBackgroundColor,
+                                    rawTransform: viewModel.rawTransform,
+                                    jpegTransform: viewModel.jpegTransform,
+                                    isMirrorEnabled: viewModel.isMirrorZoomPanEnabled,
+                                    onRAWTransformChange: { viewModel.updateRAWTransform($0) },
+                                    onJPEGTransformChange: { viewModel.updateJPEGTransform($0) },
+                                    onFitScaleMeasured: { viewModel.activeFitScale = $0 }
+                                )
+                            } else {
+                                emptyStateView
+                            }
                         }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                        // Lightweight transient HUD toast (top-center)
-                        if let hud = viewModel.hudMessage {
-                            VStack {
-                                Text(hud)
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(CullTheme.primaryText)
-                                    .padding(.horizontal, 12)
+                        // Toggleable EXIF & Fujifilm Recipe Metadata Inspector (hidden in Maximize / Full-Screen)
+                        if !hideChrome, viewModel.showMetadataInspector, let pair = viewModel.currentPair {
+                            MetadataInspectorView(
+                                pair: pair,
+                                metadata: viewModel.currentMetadata,
+                                isLoading: viewModel.isLoadingMetadata,
+                                rawLensProfileSupported: viewModel.rawLensCorrectionSupported,
+                                visibleFields: viewModel.visibleMetadataFields,
+                                appearanceMode: viewModel.appearanceMode,
+                                onToggleField: { viewModel.toggleMetadataField($0) },
+                                onApplyFieldPreset: { viewModel.applyMetadataFieldPreset($0) },
+                                onClose: { viewModel.toggleMetadataInspector() }
+                            )
+                        }
+                    }
+
+                    // Collapsible Bottom Filmstrip (hidden while Gallery View or Full-Screen chrome-hide is active)
+                    if !hideChrome && viewModel.currentShootFolder != nil && !viewModel.isGalleryMode {
+                        FilmstripView(viewModel: viewModel)
+                    }
+                }
+            }
+
+            // Lightweight transient HUD toast (top-center, works in normal and full-screen views)
+            if let hud = viewModel.hudMessage {
+                VStack {
+                    Text(hud)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(CullTheme.primaryText)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(CullTheme.surfaceBackground.opacity(0.94))
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .stroke(CullTheme.strongBorder, lineWidth: 1)
+                                )
+                                .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
+                        )
+                        .padding(.top, hideChrome ? 18 : 56)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+
+            // Hover-revealed exit button in top-right corner during Maximize Viewer (F) or Mac Full Screen (⇧F)
+            if hideChrome {
+                VStack {
+                    HStack {
+                        Spacer()
+                        ZStack(alignment: .topTrailing) {
+                            // Generous invisible hover target in the top-right corner
+                            Color.clear
+                                .frame(width: 240, height: 68)
+                                .contentShape(Rectangle())
+
+                            HStack(spacing: 6) {
+                                if !viewModel.isSystemFullScreen {
+                                    Button {
+                                        viewModel.toggleSystemFullScreen()
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "macwindow.on.rectangle")
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                            Text("Full Screen (⇧F)")
+                                                .font(.system(size: 11, weight: .medium))
+                                        }
+                                        .foregroundStyle(Color.white.opacity(0.92))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            Capsule(style: .continuous)
+                                                .fill(Color(white: 0.12, opacity: 0.86))
+                                                .overlay(
+                                                    Capsule(style: .continuous)
+                                                        .stroke(Color.white.opacity(0.24), lineWidth: 1)
+                                                )
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
+                                Button {
+                                    viewModel.exitAnyFullScreenMode()
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                        Text(viewModel.isSystemFullScreen
+                                             ? "Exit Full Screen (Esc)"
+                                             : "Restore Chrome (F / Esc)")
+                                            .font(.system(size: 11, weight: .semibold))
+                                    }
+                                    .foregroundStyle(Color.white.opacity(0.95))
+                                    .padding(.horizontal, 11)
                                     .padding(.vertical, 6)
                                     .background(
                                         Capsule(style: .continuous)
-                                            .fill(CullTheme.surfaceBackground.opacity(0.94))
+                                            .fill(Color(white: 0.12, opacity: 0.90))
                                             .overlay(
                                                 Capsule(style: .continuous)
-                                                    .stroke(CullTheme.strongBorder, lineWidth: 1)
+                                                    .stroke(Color.white.opacity(0.30), lineWidth: 1)
                                             )
-                                            .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
                                     )
-                                    .padding(.top, 14)
-                                Spacer()
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .allowsHitTesting(false)
-                            .transition(.opacity)
+                            .padding(.top, 14)
+                            .padding(.trailing, 14)
+                            .opacity(isHoveringFullScreenExitZone ? 1.0 : 0.0)
+                            .allowsHitTesting(isHoveringFullScreenExitZone)
+                            .animation(.easeInOut(duration: 0.16), value: isHoveringFullScreenExitZone)
+                        }
+                        .onHover { hovering in
+                            isHoveringFullScreenExitZone = hovering
                         }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                    // Toggleable EXIF & Fujifilm Recipe Metadata Inspector
-                    if viewModel.showMetadataInspector, let pair = viewModel.currentPair {
-                        MetadataInspectorView(
-                            pair: pair,
-                            metadata: viewModel.currentMetadata,
-                            isLoading: viewModel.isLoadingMetadata,
-                            rawLensProfileSupported: viewModel.rawLensCorrectionSupported,
-                            visibleFields: viewModel.visibleMetadataFields,
-                            appearanceMode: viewModel.appearanceMode,
-                            onToggleField: { viewModel.toggleMetadataField($0) },
-                            onApplyFieldPreset: { viewModel.applyMetadataFieldPreset($0) },
-                            onClose: { viewModel.toggleMetadataInspector() }
-                        )
-                    }
-                }
-
-                // Collapsible Bottom Filmstrip (hidden while full-window Gallery View is active)
-                if viewModel.currentShootFolder != nil && !viewModel.isGalleryMode {
-                    FilmstripView(viewModel: viewModel)
+                    Spacer()
                 }
             }
         }
+        .background(
+            PrimaryWindowTracker { window in
+                viewModel.registerPrimaryWindow(window)
+            }
+        )
         .background(viewModel.canvasBackgroundColor)
         .preferredColorScheme(viewModel.appearanceMode.preferredColorScheme)
         .onAppear {
@@ -110,6 +227,15 @@ public struct MainContentView: View {
         .onChange(of: viewModel.appearanceMode) { _, _ in
             viewModel.applyAppearanceToWindows()
         }
+        .onChange(of: viewModel.importWindowRequestCounter) { _, _ in
+            openWindow(id: Self.importerWindowID)
+        }
+        .onChange(of: viewModel.showImportSheet) { _, requested in
+            if requested {
+                viewModel.showImportSheet = false
+                openWindow(id: Self.importerWindowID)
+            }
+        }
         .onDisappear {
             viewModel.removeKeyboardMonitor()
         }
@@ -118,36 +244,21 @@ public struct MainContentView: View {
                 editingRoot: viewModel.editingRoot,
                 finalRoot: viewModel.finalRoot,
                 currentShootFolder: viewModel.currentShootFolder,
-                candidateShootFolders: viewModel.candidateShootFolders,
+                candidateShootFolders: viewModel.candidateShootSummaries,
                 appearanceMode: viewModel.appearanceMode,
                 onSelectEditingRoot: { viewModel.setEditingRoot($0) },
                 onSelectFinalRoot: { viewModel.setFinalRoot($0) },
                 onOpenShootFolder: { viewModel.openShootFolder($0) }
             )
+            .onAppear {
+                viewModel.refreshCandidateShootFolders()
+            }
         }
         .sheet(isPresented: $viewModel.showReviewSheet) {
             ReviewExecuteSheet(viewModel: viewModel)
         }
         .sheet(isPresented: $viewModel.showSettingsSheet) {
             SettingsSheet(viewModel: viewModel)
-        }
-        .sheet(isPresented: $viewModel.showImportSheet) {
-            SDCardImportSheet(
-                editingRoot: viewModel.editingRoot,
-                dayCutoffHour: viewModel.importDayCutoffHour,
-                scrollSpanDays: viewModel.importScrollSpanDays,
-                appearanceMode: viewModel.appearanceMode,
-                imagePipeline: viewModel.imagePipeline,
-                onDayCutoffChanged: { viewModel.setImportDayCutoffHour($0) },
-                onScrollSpanChanged: { viewModel.setImportScrollSpanDays($0) },
-                onOpenImportedFolder: { importedURL in
-                    viewModel.refreshCandidateShootFolders()
-                    viewModel.openShootFolder(importedURL)
-                },
-                onConfigureEditingRoot: {
-                    viewModel.showFolderSetupSheet = true
-                }
-            )
         }
         .alert(
             "Notice",
@@ -186,7 +297,7 @@ public struct MainContentView: View {
                     .controlSize(.large)
 
                     Button("Import from SD Card…") {
-                        viewModel.showImportSheet = true
+                        viewModel.requestOpenImportWindow()
                     }
                     .controlSize(.large)
                 }
@@ -204,7 +315,7 @@ public struct MainContentView: View {
                     .controlSize(.large)
 
                     Button("Import from SD Card…") {
-                        viewModel.showImportSheet = true
+                        viewModel.requestOpenImportWindow()
                     }
                     .controlSize(.large)
 

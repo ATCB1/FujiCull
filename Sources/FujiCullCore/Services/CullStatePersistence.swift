@@ -1,25 +1,65 @@
 import Foundation
 
 public struct CullStateDocument: Codable, Sendable {
-    public static let currentSchemaVersion = 1
+    public static let currentSchemaVersion = 2
 
     public let schemaVersion: Int
     public let updatedAt: Date
     public let decisions: [String: CullFlag]
+    /// Pair IDs whose `Keep Both` decision has already been executed & confirmed (staying paired with `EDITING/jpegs/`).
+    public let confirmedKeepBoth: Set<String>
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
         updatedAt: Date = Date(),
-        decisions: [String: CullFlag]
+        decisions: [String: CullFlag],
+        confirmedKeepBoth: Set<String> = []
     ) {
         self.schemaVersion = schemaVersion
         self.updatedAt = updatedAt
         self.decisions = decisions
+        self.confirmedKeepBoth = confirmedKeepBoth
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case updatedAt
+        case decisions
+        case confirmedKeepBoth
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        self.updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        self.decisions = try container.decodeIfPresent([String: CullFlag].self, forKey: .decisions) ?? [:]
+        let confirmedArray = try container.decodeIfPresent([String].self, forKey: .confirmedKeepBoth) ?? []
+        self.confirmedKeepBoth = Set(confirmedArray)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(schemaVersion, forKey: .schemaVersion)
+        try container.encode(updatedAt, forKey: .updatedAt)
+        try container.encode(decisions, forKey: .decisions)
+        if !confirmedKeepBoth.isEmpty {
+            try container.encode(confirmedKeepBoth.sorted(), forKey: .confirmedKeepBoth)
+        }
     }
 }
 
-/// Persists staged culling flags inside the active shoot folder as a hidden `.cull_state.json` file
-/// so work survives app restarts without ever modifying photo files on keystroke.
+public struct LoadedCullState: Sendable {
+    public let decisions: [String: CullFlag]
+    public let confirmedKeepBoth: Set<String>
+
+    public init(decisions: [String: CullFlag], confirmedKeepBoth: Set<String>) {
+        self.decisions = decisions
+        self.confirmedKeepBoth = confirmedKeepBoth
+    }
+}
+
+/// Persists staged culling flags and confirmed `Keep Both` selections inside the active shoot folder
+/// as a hidden `.cull_state.json` file so sessions survive app restarts without modifying photo files on keystroke.
 public struct CullStatePersistence: Sendable {
     public static let fileName = ".cull_state.json"
 
@@ -29,41 +69,66 @@ public struct CullStatePersistence: Sendable {
         shootFolder.appendingPathComponent(Self.fileName, isDirectory: false)
     }
 
-    /// Loads staged flags from `<shootFolder>/.cull_state.json`, filtering out stale or incompatible entries.
-    public func load(from shootFolder: URL, validPairs: [PhotoPair]) -> [String: CullFlag] {
+    /// Loads staged flags and confirmed `Keep Both` records from `<shootFolder>/.cull_state.json`,
+    /// filtering out stale or incompatible entries.
+    public func loadState(from shootFolder: URL, validPairs: [PhotoPair]) -> LoadedCullState {
         let url = stateFileURL(for: shootFolder)
         guard FileManager.default.fileExists(atPath: url.path),
               let data = try? Data(contentsOf: url) else {
-            return [:]
+            return LoadedCullState(decisions: [:], confirmedKeepBoth: [])
         }
 
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let document = try? decoder.decode(CullStateDocument.self, from: data) else {
-            return [:]
+            return LoadedCullState(decisions: [:], confirmedKeepBoth: [])
         }
 
         let pairMap = Dictionary(uniqueKeysWithValues: validPairs.map { ($0.id, $0) })
-        var sanitized: [String: CullFlag] = [:]
+        var sanitizedDecisions: [String: CullFlag] = [:]
         for (pairID, flag) in document.decisions {
             guard let pair = pairMap[pairID], flag.isValid(for: pair) else {
                 continue
             }
-            sanitized[pairID] = flag
+            sanitizedDecisions[pairID] = flag
         }
-        return sanitized
+
+        var sanitizedConfirmed: Set<String> = []
+        for pairID in document.confirmedKeepBoth {
+            guard let pair = pairMap[pairID], CullFlag.keepBoth.isValid(for: pair) else {
+                continue
+            }
+            // If the user explicitly re-staged a new pending decision for this pair, staged wins.
+            if sanitizedDecisions[pairID] == nil {
+                sanitizedConfirmed.insert(pairID)
+            }
+        }
+
+        return LoadedCullState(decisions: sanitizedDecisions, confirmedKeepBoth: sanitizedConfirmed)
     }
 
-    /// Atomically persists staged flags to `<shootFolder>/.cull_state.json`.
-    /// Removes the hidden state file cleanly if all flags have been cleared.
-    public func save(decisions: [String: CullFlag], in shootFolder: URL) throws {
+    /// Legacy convenience wrapper returning only pending staged flags.
+    public func load(from shootFolder: URL, validPairs: [PhotoPair]) -> [String: CullFlag] {
+        loadState(from: shootFolder, validPairs: validPairs).decisions
+    }
+
+    /// Atomically persists staged flags and confirmed `Keep Both` IDs to `<shootFolder>/.cull_state.json`.
+    /// Removes the hidden state file cleanly only when both collections are empty.
+    public func save(
+        decisions: [String: CullFlag],
+        confirmedKeepBoth: Set<String> = [],
+        in shootFolder: URL
+    ) throws {
         let url = stateFileURL(for: shootFolder)
-        if decisions.isEmpty {
+        if decisions.isEmpty && confirmedKeepBoth.isEmpty {
             removeStateFile(in: shootFolder)
             return
         }
 
-        let document = CullStateDocument(decisions: decisions)
+        let document = CullStateDocument(
+            decisions: decisions,
+            confirmedKeepBoth: confirmedKeepBoth
+        )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601

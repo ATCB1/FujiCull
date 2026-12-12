@@ -51,7 +51,7 @@ struct FujiCullApp: App {
                 .keyboardShortcut("o", modifiers: [.command])
 
                 Button("Import from SD Card / Folder…") {
-                    viewModel.showImportSheet = true
+                    viewModel.requestOpenImportWindow()
                 }
                 .keyboardShortcut("i", modifiers: [.command])
 
@@ -96,6 +96,57 @@ struct FujiCullApp: App {
                 }
                 .disabled(!viewModel.canRedo)
             }
+
+            CommandGroup(after: .toolbar) {
+                Button(viewModel.isMaximizedViewer ? "Restore Window Chrome" : "Maximize Viewer in App") {
+                    viewModel.toggleMaximizeViewer()
+                }
+
+                Button(viewModel.isSystemFullScreen ? "Exit Full Screen on Mac" : "Full Screen on Mac") {
+                    viewModel.toggleSystemFullScreen()
+                }
+                .keyboardShortcut("f", modifiers: [.command, .control])
+
+                Button("Toggle Bottom Filmstrip") {
+                    if viewModel.isLibraryMode {
+                        viewModel.libraryViewModel.toggleFilmstrip()
+                    } else {
+                        viewModel.toggleFilmstrip()
+                    }
+                }
+            }
         }
+
+        // Dedicated freely resizable native macOS Window for the SD Card / Folder Importer
+        Window("Import from SD Card", id: MainContentView.importerWindowID) {
+            SDCardImportSheet(
+                editingRoot: viewModel.editingRoot,
+                dayCutoffHour: viewModel.importDayCutoffHour,
+                scrollSpanDays: viewModel.importScrollSpanDays,
+                thumbnailWidth: viewModel.importThumbnailWidth,
+                renameMode: viewModel.importRenameMode,
+                zeroPadNumbers: viewModel.importZeroPadNumbers,
+                appearanceMode: viewModel.appearanceMode,
+                imagePipeline: viewModel.imagePipeline,
+                onDayCutoffChanged: { viewModel.setImportDayCutoffHour($0) },
+                onScrollSpanChanged: { viewModel.setImportScrollSpanDays($0) },
+                onThumbnailWidthChanged: { viewModel.setImportThumbnailWidth($0) },
+                onWindowSizeChanged: { size in
+                    viewModel.bookmarkStore.importWindowSize = size
+                },
+                onOpenImportedFolder: { importedURL in
+                    viewModel.refreshCandidateShootFolders()
+                    viewModel.openShootFolder(importedURL)
+                },
+                onConfigureEditingRoot: {
+                    viewModel.showFolderSetupSheet = true
+                }
+            )
+        }
+        .windowStyle(.titleBar)
+        .defaultSize(
+            width: viewModel.bookmarkStore.importWindowSize.width,
+            height: viewModel.bookmarkStore.importWindowSize.height
+        )
     }
 }

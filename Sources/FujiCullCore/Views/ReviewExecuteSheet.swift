@@ -71,11 +71,13 @@ public struct ReviewExecuteSheet: View {
             )
 
             summaryRow(
-                icon: "folder.badge.plus",
+                icon: "square.stack.3d.up",
                 accent: CullFlag.keepBoth.badgeColor,
-                title: "Move JPEGs into local JPEG/ subfolder",
-                count: plan.jpegsMovingToLocalJPEGCount,
-                unit: plan.jpegsMovingToLocalJPEGCount == 1 ? "JPEG" : "JPEGs",
+                title: plan.jpegsMovingToLocalJPEGCount > 0
+                    ? "Keep Both (EDITING/jpegs/ · \(plan.jpegsMovingToLocalJPEGCount) legacy move)"
+                    : "Keep Both (already in EDITING/jpegs/ — no move)",
+                count: plan.keepBothPairIDs.count,
+                unit: plan.keepBothPairIDs.count == 1 ? "pair" : "pairs",
                 pathDetail: plan.localJPEGDirectory.path
             )
 
@@ -320,7 +322,9 @@ public struct ReviewExecuteSheet: View {
                     .foregroundStyle(CullTheme.primaryText)
                 Text(result.stateFileRemoved
                      ? "Folder refreshed and .cull_state.json cleaned up."
-                     : "Folder refreshed. Unfinished items remain staged in .cull_state.json.")
+                     : (result.allSucceeded
+                        ? "Folder refreshed. Confirmed Keep Both flags saved in .cull_state.json."
+                        : "Folder refreshed. Unfinished items remain staged in .cull_state.json."))
                     .font(.system(size: 12))
                     .foregroundStyle(CullTheme.secondaryText)
             }
@@ -336,7 +340,13 @@ public struct ReviewExecuteSheet: View {
                 count: result.exportedToMiscCount,
                 accent: CullFlag.keepJPEGMisc.badgeColor
             )
-            resultMetricRow("JPEGs moved to local JPEG/", count: result.movedToLocalJPEGCount, accent: CullFlag.keepBoth.badgeColor)
+            resultMetricRow(
+                result.movedToLocalJPEGCount > 0
+                    ? "Keep Both confirmed (\(result.movedToLocalJPEGCount) legacy moved to EDITING/jpegs/)"
+                    : "Keep Both confirmed (in EDITING/jpegs/)",
+                count: result.confirmedKeepBothCount,
+                accent: CullFlag.keepBoth.badgeColor
+            )
             resultMetricRow("RAWs kept in editing folder", count: result.rawsKeptInPlaceCount, accent: CullFlag.keepRAW.badgeColor)
             resultMetricRow("Files moved to macOS Trash", count: result.movedToTrashCount, accent: CullFlag.discard.badgeColor)
             if result.skippedCount > 0 {

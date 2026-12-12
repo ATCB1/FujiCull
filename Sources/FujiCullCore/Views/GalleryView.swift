@@ -74,6 +74,7 @@ public struct GalleryView: View {
                                         GalleryTileView(
                                             item: item,
                                             flag: viewModel.flag(for: item.pair),
+                                            isConfirmedKeepBoth: viewModel.isConfirmedKeepBoth(item.pair.id),
                                             isSelected: viewModel.selectedPairID == item.pair.id,
                                             thumbnailHeight: CGFloat(thumbnailWidth) * 0.70,
                                             imagePipeline: viewModel.imagePipeline,
@@ -250,6 +251,7 @@ public struct GalleryView: View {
 private struct GalleryTileView: View {
     let item: GalleryDisplayItem
     let flag: CullFlag?
+    let isConfirmedKeepBoth: Bool
     let isSelected: Bool
     let thumbnailHeight: CGFloat
     let imagePipeline: ImageCachePipeline
@@ -326,14 +328,14 @@ private struct GalleryTileView: View {
                             Spacer()
 
                             if let flag {
-                                Text(flag.shortLabel)
+                                Text(isConfirmedKeepBoth ? "BOTH ✓" : flag.shortLabel)
                                     .font(.system(size: 9.5, weight: .bold, design: .rounded))
                                     .foregroundStyle(Color.white)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background(
                                         RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                            .fill(flag.badgeColor.opacity(0.92))
+                                            .fill(flag.badgeColor.opacity(isConfirmedKeepBoth ? 0.78 : 0.92))
                                     )
                             }
                         }

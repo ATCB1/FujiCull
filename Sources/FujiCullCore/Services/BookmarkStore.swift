@@ -30,6 +30,12 @@ public final class BookmarkStore {
         static let miscMaxFileSizeMB = "FujiCull.miscMaxFileSizeMB"
         static let previewCacheMaxGB = "FujiCull.previewCacheMaxGB"
         static let importScrollSpanDays = "FujiCull.importScrollSpanDays"
+        // V3.1 Settings
+        static let importRenameMode = "FujiCull.importRenameMode"
+        static let importZeroPadNumbers = "FujiCull.importZeroPadNumbers"
+        static let importThumbnailWidth = "FujiCull.importThumbnailWidth"
+        static let importWindowWidth = "FujiCull.importWindowWidth"
+        static let importWindowHeight = "FujiCull.importWindowHeight"
     }
 
     private let defaults: UserDefaults
@@ -153,6 +159,49 @@ public final class BookmarkStore {
             return min(max(defaults.integer(forKey: Keys.importScrollSpanDays), 1), 30)
         }
         set { defaults.set(min(max(newValue, 1), 30), forKey: Keys.importScrollSpanDays) }
+    }
+
+    /// Chronological auto-renaming mode on SD card import (default: `1 - <Folder Name>`).
+    public var importRenameMode: ImportRenameMode {
+        get {
+            guard let raw = defaults.string(forKey: Keys.importRenameMode),
+                  let mode = ImportRenameMode(rawValue: raw) else {
+                return .numberFirst
+            }
+            return mode
+        }
+        set { defaults.set(newValue.rawValue, forKey: Keys.importRenameMode) }
+    }
+
+    /// Whether to zero-pad sequential numbers during SD card import (default OFF).
+    public var importZeroPadNumbers: Bool {
+        get { defaults.bool(forKey: Keys.importZeroPadNumbers) }
+        set { defaults.set(newValue, forKey: Keys.importZeroPadNumbers) }
+    }
+
+    /// Persisted thumbnail width inside the SD Card Importer grid.
+    public var importThumbnailWidth: Double {
+        get {
+            if defaults.object(forKey: Keys.importThumbnailWidth) == nil { return 160.0 }
+            return min(max(defaults.double(forKey: Keys.importThumbnailWidth), 100.0), 320.0)
+        }
+        set { defaults.set(min(max(newValue, 100.0), 320.0), forKey: Keys.importThumbnailWidth) }
+    }
+
+    /// Persisted Importer window dimensions.
+    public var importWindowSize: CGSize {
+        get {
+            let w = defaults.double(forKey: Keys.importWindowWidth)
+            let h = defaults.double(forKey: Keys.importWindowHeight)
+            return CGSize(
+                width: w >= 860 ? w : 1120,
+                height: h >= 600 ? h : 780
+            )
+        }
+        set {
+            defaults.set(max(Double(newValue.width), 860), forKey: Keys.importWindowWidth)
+            defaults.set(max(Double(newValue.height), 600), forKey: Keys.importWindowHeight)
+        }
     }
 
     public var autoAdvanceOnFlag: Bool {

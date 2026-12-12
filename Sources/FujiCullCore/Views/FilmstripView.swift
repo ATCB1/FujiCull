@@ -56,7 +56,7 @@ public struct FilmstripView: View {
                 )
             }
             .buttonStyle(.plain)
-            .help("Toggle Filmstrip (F)")
+            .help("Toggle Filmstrip (B)")
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
@@ -203,6 +203,7 @@ public struct FilmstripView: View {
                             FilmstripItemView(
                                 pair: pair,
                                 flag: viewModel.flag(for: pair),
+                                isConfirmedKeepBoth: viewModel.isConfirmedKeepBoth(pair.id),
                                 burstGroup: burst,
                                 isSelected: viewModel.selectedPairID == pair.id,
                                 imagePipeline: viewModel.imagePipeline
@@ -235,6 +236,7 @@ public struct FilmstripView: View {
 private struct FilmstripItemView: View {
     let pair: PhotoPair
     let flag: CullFlag?
+    let isConfirmedKeepBoth: Bool
     let burstGroup: BurstGroup?
     let isSelected: Bool
     let imagePipeline: ImageCachePipeline
@@ -280,14 +282,14 @@ private struct FilmstripItemView: View {
                         Spacer()
 
                         if let flag {
-                            Text(flag.shortLabel)
+                            Text(isConfirmedKeepBoth ? "BOTH ✓" : flag.shortLabel)
                                 .font(.system(size: 8.5, weight: .bold, design: .rounded))
                                 .foregroundStyle(Color.white)
                                 .padding(.horizontal, 4.5)
                                 .padding(.vertical, 1.5)
                                 .background(
                                     RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                        .fill(flag.badgeColor.opacity(0.92))
+                                        .fill(flag.badgeColor.opacity(isConfirmedKeepBoth ? 0.78 : 0.92))
                                 )
                         }
                     }

@@ -758,4 +758,350 @@ struct FujiCullTests {
         let buckets1d = ImportGroupingEngine.buildScrollDateBuckets(for: items, cutoffHour: 4, spanDays: 1, calendar: cal)
         #expect(buckets1d.count == 5)
     }
+
+    // MARK: - V3.1 Tests: Strict Image Allowlist, Visible EDITING/jpegs/ Architecture, Chronological Renaming & Full-Screen
+
+    @Test func v31StrictImageAllowlistExcludesVideosAndSidecarsAtScanAndCopy() async throws {
+        try await withTempDirectory { root in
+            let card = root.appendingPathComponent("SD_CARD/DCIM/100_FUJI", isDirectory: true)
+            let editingRoot = root.appendingPathComponent("EDITING", isDirectory: true)
+            try FileManager.default.createDirectory(at: card, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: editingRoot, withIntermediateDirectories: true)
+
+            let mixedFiles = [
+                "DSCF0001.RAF", "DSCF0001.JPG",
+                "DSCF0002.raf", "DSCF0002.jpeg",
+                "DSCF0003.MOV", "DSCF0003.mov",
+                "DSCF0004.MP4", "DSCF0005.M4V",
+                "DSCF0006.AVI", "DSCF0007.MTS",
+                "DSCF0008.THM", "DSCF0001.XMP",
+                "NOTES.TXT", "._DSCF0001.RAF"
+            ]
+            for (idx, name) in mixedFiles.enumerated() {
+                try Data("payload-\(idx)-\(name)".utf8).write(to: card.appendingPathComponent(name))
+            }
+
+            // 1. Verify scanner ONLY surfaces strictly allowlisted image extensions
+            let scanned = await SDCardScanner().scanSource(at: card)
+            #expect(scanned.count == 2)
+            #expect(scanned.map(\.baseName) == ["DSCF0001", "DSCF0002"])
+
+            // 2. Verify copy stage ALSO enforces strict allowlist even if a caller manually passes .MOV / .XMP URLs!
+            let bogusVideo = card.appendingPathComponent("DSCF0003.MOV")
+            let bogusSidecar = card.appendingPathComponent("DSCF0001.XMP")
+            let poisonedItem = ImportPhotoItem(
+                id: "poison",
+                baseName: "DSCF0003",
+                rawURL: bogusVideo,
+                jpegURL: bogusSidecar,
+                captureDate: Date(),
+                hasEXIFDate: false,
+                totalSizeBytes: 20
+            )
+            let group = ImportGroupSection(
+                groupIndex: 0,
+                startIndex: 0,
+                endIndex: 3,
+                items: scanned + [poisonedItem],
+                dateRangeLabel: "2026-12-10",
+                customDescription: "",
+                computedFolderName: "2026-12-10"
+            )
+
+            let result = await SDCardImportEngine().executeCopyImport(
+                groups: [group],
+                editingRoot: editingRoot,
+                renameMode: .keepOriginal
+            ) { _ in }
+
+            #expect(result.allSucceeded)
+            #expect(result.copiedFilesCount == 4) // ONLY the 2 RAFs + 2 JPG/JPEGs!
+            let copiedRAWs = try FileManager.default.contentsOfDirectory(
+                at: editingRoot.appendingPathComponent("2026-12-10"),
+                includingPropertiesForKeys: nil
+            ).map(\.lastPathComponent).sorted()
+            let copiedJPEGs = try FileManager.default.contentsOfDirectory(
+                at: editingRoot.appendingPathComponent("jpegs/2026-12-10"),
+                includingPropertiesForKeys: nil
+            ).map(\.lastPathComponent).sorted()
+
+            #expect(copiedRAWs == ["DSCF0001.RAF", "DSCF0002.raf"])
+            #expect(copiedJPEGs == ["DSCF0001.JPG", "DSCF0002.jpeg"])
+        }
+    }
+
+    @Test func v31MirroredJpegsTreePairingCountsKeepBothPersistenceAndPruning() async throws {
+        try await withTempDirectory { root in
+            let editingRoot = root.appendingPathComponent("EDITING", isDirectory: true)
+            let finalRoot = root.appendingPathComponent("FINAL", isDirectory: true)
+            let nestedShoot = editingRoot.appendingPathComponent("Japan_Trip/Day_01", isDirectory: true)
+            let mirroredJPEGDir = editingRoot.appendingPathComponent("jpegs/Japan_Trip/Day_01", isDirectory: true)
+            let legacyShoot = editingRoot.appendingPathComponent("Legacy_Shoot", isDirectory: true)
+
+            try FileManager.default.createDirectory(at: nestedShoot, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: mirroredJPEGDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: legacyShoot, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: finalRoot, withIntermediateDirectories: true)
+
+            // Mirrored RAW+JPEG shoot (2 pairs)
+            try Data("raw1".utf8).write(to: nestedShoot.appendingPathComponent("1 - Day_01.RAF"))
+            try Data("jpg1".utf8).write(to: mirroredJPEGDir.appendingPathComponent("1 - Day_01.JPG"))
+            try Data("raw2".utf8).write(to: nestedShoot.appendingPathComponent("2 - Day_01.RAF"))
+            try Data("jpg2".utf8).write(to: mirroredJPEGDir.appendingPathComponent("2 - Day_01.JPG"))
+
+            // Legacy in-place shoot (1 RAW + 1 legacy JPEG directly inside shoot folder)
+            try Data("legacyraw".utf8).write(to: legacyShoot.appendingPathComponent("DSCF0100.RAF"))
+            try Data("legacyjpg".utf8).write(to: legacyShoot.appendingPathComponent("DSCF0100.JPG"))
+
+            let scanner = FolderScanner()
+
+            // 1. `EDITING/jpegs/` must be completely excluded from candidate shoot folders!
+            let summaries = scanner.listCandidateShootFolderSummaries(inside: editingRoot)
+            let relPaths = summaries.map(\.relativePath)
+            #expect(!relPaths.contains(where: { $0.lowercased().hasPrefix("jpegs") }))
+            let daySummary = try #require(summaries.first(where: { $0.relativePath == "Japan_Trip/Day_01" }))
+            #expect(daySummary.rawCount == 2)
+            #expect(daySummary.jpegCount == 2)
+            #expect(!daySummary.hasZeroJPEGs)
+
+            // 2. Paired loading pairs RAWs from EDITING/<rel>/ with JPEGs from EDITING/jpegs/<rel>/
+            let pairs = try scanner.scan(shootFolder: nestedShoot, editingRoot: editingRoot)
+            #expect(pairs.count == 2)
+            #expect(pairs.allSatisfy { $0.pairType == .paired })
+
+            // 3. Keep Both on already-mirrored pair performs ZERO file moves and persists confirmed Keep Both in .cull_state.json
+            let engine = BatchExecutionEngine()
+            let decisions1: [String: CullFlag] = [
+                pairs[0].id: .keepBoth,
+                pairs[1].id: .keepRAW
+            ]
+            let plan1 = engine.buildPlan(
+                shootFolder: nestedShoot,
+                editingRoot: editingRoot,
+                finalRoot: finalRoot,
+                pairs: pairs,
+                decisions: decisions1
+            )
+            #expect(plan1.jpegsAlreadyMirroredKeepBothCount == 1)
+            #expect(plan1.jpegsMovingToLocalJPEGCount == 0)
+
+            let res1 = await engine.execute(
+                plan: plan1,
+                decisions: decisions1,
+                conflictStrategy: .requireManualResolution,
+                editingRoot: editingRoot,
+                appendPassCounter: false,
+                deleteEmptyEditingFolder: false
+            ) { _ in }
+
+            #expect(res1.allSucceeded)
+            #expect(res1.movedToLocalJPEGCount == 0)
+            #expect(res1.confirmedKeepBothCount == 1)
+            #expect(FileManager.default.fileExists(atPath: mirroredJPEGDir.appendingPathComponent("1 - Day_01.JPG").path))
+            #expect(!FileManager.default.fileExists(atPath: mirroredJPEGDir.appendingPathComponent("2 - Day_01.JPG").path))
+
+            // Reloading .cull_state.json preserves confirmed Keep Both rather than resetting to unreviewed!
+            let pairsAfter1 = try scanner.scan(shootFolder: nestedShoot, editingRoot: editingRoot)
+            let reloadedState = CullStatePersistence().loadState(from: nestedShoot, validPairs: pairsAfter1)
+            #expect(reloadedState.decisions.isEmpty)
+            #expect(reloadedState.confirmedKeepBoth == Set([pairs[0].id]))
+
+            // 4. Now flag the remaining paired shot as Keep RAW Only -> empties EDITING/jpegs/Japan_Trip/Day_01
+            //    and prunes BOTH Day_01 and Japan_Trip inside EDITING/jpegs/, while keeping EDITING/jpegs/ intact!
+            let decisions2: [String: CullFlag] = [pairsAfter1[0].id: .keepRAW]
+            let plan2 = engine.buildPlan(
+                shootFolder: nestedShoot,
+                editingRoot: editingRoot,
+                finalRoot: finalRoot,
+                pairs: pairsAfter1,
+                decisions: decisions2
+            )
+            let res2 = await engine.execute(
+                plan: plan2,
+                decisions: decisions2,
+                existingConfirmedKeepBoth: reloadedState.confirmedKeepBoth,
+                conflictStrategy: .requireManualResolution,
+                editingRoot: editingRoot,
+                appendPassCounter: false,
+                deleteEmptyEditingFolder: false
+            ) { _ in }
+
+            #expect(res2.allSucceeded)
+            #expect(!FileManager.default.fileExists(atPath: mirroredJPEGDir.path))
+            #expect(!FileManager.default.fileExists(atPath: editingRoot.appendingPathComponent("jpegs/Japan_Trip").path))
+            #expect(FileManager.default.fileExists(atPath: editingRoot.appendingPathComponent("jpegs").path))
+
+            // Folder summary now shows 2 RAW, 0 JPG -> pastel green hasZeroJPEGs == true!
+            let summariesAfter = scanner.listCandidateShootFolderSummaries(inside: editingRoot)
+            let updatedDaySummary = try #require(summariesAfter.first(where: { $0.relativePath == "Japan_Trip/Day_01" }))
+            #expect(updatedDaySummary.rawCount == 2)
+            #expect(updatedDaySummary.jpegCount == 0)
+            #expect(updatedDaySummary.hasZeroJPEGs)
+
+            // 5. Legacy Keep Both moves legacy in-place JPEG into EDITING/jpegs/Legacy_Shoot/
+            let legacyPairs = try scanner.scan(shootFolder: legacyShoot, editingRoot: editingRoot)
+            #expect(legacyPairs.count == 1)
+            #expect(legacyPairs[0].pairType == .paired)
+            let legacyPlan = engine.buildPlan(
+                shootFolder: legacyShoot,
+                editingRoot: editingRoot,
+                finalRoot: finalRoot,
+                pairs: legacyPairs,
+                decisions: [legacyPairs[0].id: .keepBoth]
+            )
+            #expect(legacyPlan.jpegsMovingToLocalJPEGCount == 1)
+            let legacyRes = await engine.execute(
+                plan: legacyPlan,
+                decisions: [legacyPairs[0].id: .keepBoth],
+                conflictStrategy: .requireManualResolution,
+                editingRoot: editingRoot
+            ) { _ in }
+            #expect(legacyRes.allSucceeded)
+            #expect(legacyRes.movedToLocalJPEGCount == 1)
+            #expect(FileManager.default.fileExists(atPath: editingRoot.appendingPathComponent("jpegs/Legacy_Shoot/DSCF0100.JPG").path))
+            #expect(!FileManager.default.fileExists(atPath: legacyShoot.appendingPathComponent("DSCF0100.JPG").path))
+        }
+    }
+
+    @Test func v31ChronologicalAutoRenamingNaturalSortAndAppendContinuation() async throws {
+        try await withTempDirectory { root in
+            let cardDir = root.appendingPathComponent("SD_CARD", isDirectory: true)
+            let editingRoot = root.appendingPathComponent("EDITING", isDirectory: true)
+            try FileManager.default.createDirectory(at: cardDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: editingRoot, withIntermediateDirectories: true)
+
+            let baseDate = Date(timeIntervalSince1970: 1_765_324_800)
+
+            // Create 10 pairs so we test natural sorting (2 before 10) + chronological sorting
+            var batch1Items: [ImportPhotoItem] = []
+            for i in 1...10 {
+                let name = String(format: "DSCF%04d", 2000 - i) // reverse filename order vs timestamp!
+                let rawURL = cardDir.appendingPathComponent("\(name).RAF")
+                let jpgURL = cardDir.appendingPathComponent("\(name).JPG")
+                try Data("raw-batch1-\(i)".utf8).write(to: rawURL)
+                try Data("jpg-batch1-\(i)".utf8).write(to: jpgURL)
+                batch1Items.append(
+                    ImportPhotoItem(
+                        id: "b1-\(i)",
+                        baseName: name,
+                        rawURL: rawURL,
+                        jpegURL: jpgURL,
+                        captureDate: baseDate.addingTimeInterval(Double(i * 10)),
+                        hasEXIFDate: true,
+                        totalSizeBytes: 30
+                    )
+                )
+            }
+
+            let folderName = "2026-12-10 - London"
+            let group1 = ImportGroupSection(
+                groupIndex: 0,
+                startIndex: 0,
+                endIndex: batch1Items.count,
+                items: batch1Items.reversed(), // Intentionally unsorted input
+                dateRangeLabel: "2026-12-10",
+                customDescription: "London",
+                computedFolderName: folderName
+            )
+
+            let engine = SDCardImportEngine()
+            let res1 = await engine.executeCopyImport(
+                groups: [group1],
+                editingRoot: editingRoot,
+                renameMode: .numberFirst,
+                zeroPadNumbers: false
+            ) { _ in }
+            #expect(res1.allSucceeded)
+            #expect(res1.copiedFilesCount == 20)
+
+            // Verify FolderScanner sorts naturally: "1 - 2026-12-10 - London", "2 - ...", ..., "10 - ..."
+            let shootDir = editingRoot.appendingPathComponent(folderName, isDirectory: true)
+            let scanned1 = try FolderScanner().scan(shootFolder: shootDir, editingRoot: editingRoot)
+            #expect(scanned1.count == 10)
+            #expect(scanned1[0].baseName == "1 - \(folderName)")
+            #expect(scanned1[1].baseName == "2 - \(folderName)")
+            #expect(scanned1[9].baseName == "10 - \(folderName)")
+            #expect(scanned1.allSatisfy { $0.pairType == .paired })
+
+            // Verify appending a second batch continues cleanly at 11!
+            let extraRAW = cardDir.appendingPathComponent("DSCF9999.RAF")
+            let extraJPG = cardDir.appendingPathComponent("DSCF9999.JPG")
+            try Data("raw-batch2-11".utf8).write(to: extraRAW)
+            try Data("jpg-batch2-11".utf8).write(to: extraJPG)
+            let batch2Item = ImportPhotoItem(
+                id: "b2-11",
+                baseName: "DSCF9999",
+                rawURL: extraRAW,
+                jpegURL: extraJPG,
+                captureDate: baseDate.addingTimeInterval(500),
+                hasEXIFDate: true,
+                totalSizeBytes: 30
+            )
+            let group2 = ImportGroupSection(
+                groupIndex: 0,
+                startIndex: 0,
+                endIndex: 1,
+                items: [batch2Item],
+                dateRangeLabel: "2026-12-10",
+                customDescription: "London",
+                computedFolderName: folderName
+            )
+            let res2 = await engine.executeCopyImport(
+                groups: [group2],
+                editingRoot: editingRoot,
+                renameMode: .numberFirst,
+                zeroPadNumbers: false
+            ) { _ in }
+            #expect(res2.allSucceeded)
+            #expect(res2.copiedFilesCount == 2)
+            #expect(FileManager.default.fileExists(atPath: shootDir.appendingPathComponent("11 - \(folderName).RAF").path))
+            #expect(FileManager.default.fileExists(atPath: editingRoot.appendingPathComponent("jpegs/\(folderName)/11 - \(folderName).JPG").path))
+
+            // Verify Folder Name First + Zero-Pad formatting helpers
+            let paddedName = ImportNamingEngine.formattedBaseName(
+                sequenceNumber: 7,
+                maxSequenceInFolder: 42,
+                folderName: "2026-12-10",
+                originalBaseName: "DSCF0007",
+                mode: .folderNameFirst,
+                zeroPad: true
+            )
+            #expect(paddedName == "2026-12-10 - 007")
+        }
+    }
+
+    @MainActor
+    @Test func v31TwoTierFullScreenAndLibraryFilmstripShortcuts() throws {
+        let suiteName = "FujiCullTest.v31FullScreen.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let vm = CullingViewModel(bookmarkStore: BookmarkStore(defaults: defaults))
+
+        // Tier 1 Maximize Viewer (`F`) hides chrome and restores cleanly on `Esc`
+        #expect(!vm.isMaximizedViewer)
+        #expect(!vm.isFullCanvasChromeHidden)
+        #expect(vm.handleKeyDown(keyCode: 3, modifiers: [], characters: "f"))
+        #expect(vm.isMaximizedViewer)
+        #expect(vm.isFullCanvasChromeHidden)
+        #expect(vm.handleKeyDown(keyCode: 53, modifiers: [], characters: nil)) // Escape
+        #expect(!vm.isMaximizedViewer)
+        #expect(!vm.isFullCanvasChromeHidden)
+
+        // Bottom filmstrip toggle (`B`) works in Cull view AND Library view
+        #expect(vm.isFilmstripExpanded)
+        #expect(vm.handleKeyDown(keyCode: 11, modifiers: [], characters: "b"))
+        #expect(!vm.isFilmstripExpanded)
+
+        vm.setLibraryMode(true)
+        #expect(vm.libraryViewModel.isFilmstripVisible)
+        #expect(vm.handleKeyDown(keyCode: 11, modifiers: [], characters: "b"))
+        #expect(!vm.libraryViewModel.isFilmstripVisible)
+
+        // Maximize Viewer (`F`) also works cleanly inside Library view
+        #expect(vm.handleKeyDown(keyCode: 3, modifiers: [], characters: "f"))
+        #expect(vm.isMaximizedViewer)
+        #expect(vm.handleKeyDown(keyCode: 53, modifiers: [], characters: nil))
+        #expect(!vm.isMaximizedViewer)
+    }
 }

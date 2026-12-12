@@ -1,26 +1,39 @@
 import CryptoKit
 import Foundation
 
-/// Safe **copy-only** SD card importer.
+/// Safe **copy-only** SD card importer using the visible `EDITING/jpegs/` mirrored architecture
+/// and chronological auto-renaming.
 ///
 /// Guarantees:
+/// - Strict image-only extension allowlist (`raf`, `cr2`, `cr3`, `arw`, `nef`, `dng`, `jpg`, `jpeg`)
+///   enforced at the copy stage as well as scanning — videos and sidecars are never copied.
 /// - NEVER moves, trashes, or deletes any file on the SD card / source volume (`copyItem` only).
-/// - Automatically creates target `EDITING/<groupFolderName>/` folders.
-/// - Detects existing files at the destination: skips identical files cleanly (verified by size + SHA-256)
-///   and never silently overwrites non-identical files.
+/// - Copies RAWs into `EDITING/<folderName>/` and JPEGs into `EDITING/jpegs/<folderName>/`.
+/// - Always creates the anchor folder `EDITING/<folderName>/` even for JPEG-only shoots.
+/// - Sorts items chronologically within each group and assigns identical sequence numbers to RAW+JPEG pairs,
+///   continuing from `maxExisting + 1` when appending to existing folders.
 public struct SDCardImportEngine: Sendable {
     public init() {}
 
     public func executeCopyImport(
         groups: [ImportGroupSection],
         editingRoot: URL,
+        renameMode: ImportRenameMode = .numberFirst,
+        zeroPadNumbers: Bool = false,
         appendSuffixOnDifferentConflict: Bool = false,
         onProgress: @escaping @Sendable (ImportCopyProgress) -> Void
     ) async -> ImportExecutionResult {
         await Task.detached(priority: .userInitiated) { () -> ImportExecutionResult in
             let fm = FileManager.default
             let canonicalEditing = PathMirrorService.canonicalDirectoryURL(editingRoot)
-            let totalFiles = groups.reduce(0) { $0 + $1.totalFileCount }
+            let mirroredJPEGsRoot = PathMirrorService.mirroredJPEGsRoot(for: canonicalEditing)
+
+            // Count ONLY strictly allowlisted image files across all groups
+            let totalFiles = groups.reduce(0) { acc, group in
+                acc + group.items.reduce(0) { inner, item in
+                    inner + item.allSourceURLs.filter { SupportedMediaExtensions.isAllowedImageURL($0) }.count
+                }
+            }
 
             var completedFiles = 0
             var totalCopied = 0
@@ -30,37 +43,122 @@ public struct SDCardImportEngine: Sendable {
             var failures: [ImportCopyFailure] = []
 
             for group in groups {
-                let destDir = canonicalEditing.appendingPathComponent(group.computedFolderName, isDirectory: true)
+                let folderName = group.computedFolderName
+                let rawDestDir = canonicalEditing.appendingPathComponent(folderName, isDirectory: true)
+                let jpegDestDir = mirroredJPEGsRoot.appendingPathComponent(folderName, isDirectory: true)
                 var groupCopied = 0
                 var groupSkippedIdentical = 0
 
+                // Always create the anchor shoot folder inside EDITING/ (even for JPEG-only shoots!)
                 do {
-                    if !fm.fileExists(atPath: destDir.path) {
-                        try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+                    if !fm.fileExists(atPath: rawDestDir.path) {
+                        try fm.createDirectory(at: rawDestDir, withIntermediateDirectories: true)
                     }
                 } catch {
                     failures.append(
                         ImportCopyFailure(
-                            fileName: group.computedFolderName,
+                            fileName: folderName,
                             message: "Could not create destination folder: \(error.localizedDescription)"
                         )
                     )
-                    completedFiles += group.totalFileCount
+                    completedFiles += group.items.reduce(0) { $0 + $1.allSourceURLs.filter { SupportedMediaExtensions.isAllowedImageURL($0) }.count }
                     continue
                 }
 
-                for item in group.items {
-                    for sourceURL in item.allSourceURLs {
+                // Chronological sort within the group (EXIF timestamp ascending, natural filename tie-breaker)
+                let sortedItems = ImportNamingEngine.sortChronologically(group.items)
+
+                // Check if this group contains any allowlisted JPEGs before creating EDITING/jpegs/<folderName>/
+                let hasAnyJPEG = sortedItems.contains { item in
+                    if let j = item.jpegURL { return SupportedMediaExtensions.isAllowedImageURL(j) }
+                    return false
+                }
+                if hasAnyJPEG && !fm.fileExists(atPath: jpegDestDir.path) {
+                    do {
+                        try fm.createDirectory(at: jpegDestDir, withIntermediateDirectories: true)
+                    } catch {
+                        failures.append(
+                            ImportCopyFailure(
+                                fileName: "jpegs/\(folderName)",
+                                message: "Could not create mirrored JPEG folder: \(error.localizedDescription)"
+                            )
+                        )
+                        completedFiles += sortedItems.reduce(0) { $0 + $1.allSourceURLs.filter { SupportedMediaExtensions.isAllowedImageURL($0) }.count }
+                        continue
+                    }
+                }
+
+                // Index existing files in rawDestDir and jpegDestDir by byte size for O(1) identical-file detection
+                var existingRAWsBySize = Self.indexFilesBySize(in: rawDestDir)
+                var existingJPEGsBySize = Self.indexFilesBySize(in: jpegDestDir)
+
+                // Determine starting sequence number when appending to an existing folder
+                let highestExisting = ImportNamingEngine.highestExistingSequenceNumber(
+                    folderName: folderName,
+                    rawDirectory: rawDestDir,
+                    jpegDirectory: jpegDestDir
+                )
+                var nextSequence = highestExisting + 1
+                let maxPossibleSequence = highestExisting + sortedItems.count
+
+                for item in sortedItems {
+                    // Enforce strict allowlist on both RAW and JPEG URLs at the copy stage
+                    let validRAW = item.rawURL.flatMap { SupportedMediaExtensions.isAllowedImageURL($0) && SupportedMediaExtensions.isRAW($0.pathExtension) ? $0 : nil }
+                    let validJPEG = item.jpegURL.flatMap { SupportedMediaExtensions.isAllowedImageURL($0) && SupportedMediaExtensions.isJPEG($0.pathExtension) ? $0 : nil }
+                    guard validRAW != nil || validJPEG != nil else { continue }
+
+                    // When renaming is enabled, skip pairs whose files already exist identically in destination
+                    // BEFORE consuming a new sequence number so re-importing never duplicates or creates sequence gaps.
+                    let rawAlreadyPresent = validRAW.map { Self.findIdenticalFile(to: $0, in: existingRAWsBySize) != nil } ?? true
+                    let jpegAlreadyPresent = validJPEG.map { Self.findIdenticalFile(to: $0, in: existingJPEGsBySize) != nil } ?? true
+                    if renameMode != .keepOriginal && rawAlreadyPresent && jpegAlreadyPresent {
+                        let pairCount = (validRAW != nil ? 1 : 0) + (validJPEG != nil ? 1 : 0)
+                        totalSkippedIdentical += pairCount
+                        groupSkippedIdentical += pairCount
+                        completedFiles += pairCount
+                        continue
+                    }
+
+                    // Assign ONE shared base filename for the entire pair so RAW + JPEG pairing stays 100% intact
+                    let assignedBaseName: String
+                    if renameMode == .keepOriginal {
+                        assignedBaseName = item.baseName
+                    } else {
+                        assignedBaseName = ImportNamingEngine.formattedBaseName(
+                            sequenceNumber: nextSequence,
+                            maxSequenceInFolder: maxPossibleSequence,
+                            folderName: folderName,
+                            originalBaseName: item.baseName,
+                            mode: renameMode,
+                            zeroPad: zeroPadNumbers
+                        )
+                        nextSequence += 1
+                    }
+
+                    let pairTasks: [(sourceURL: URL, destDir: URL, isRAW: Bool)] = [
+                        validRAW.map { ($0, rawDestDir, true) },
+                        validJPEG.map { ($0, jpegDestDir, false) }
+                    ].compactMap { $0 }
+
+                    for task in pairTasks {
+                        let sourceURL = task.sourceURL
+                        // Belt-and-suspenders allowlist guard right before copy
+                        guard SupportedMediaExtensions.isAllowedImageURL(sourceURL) else {
+                            continue
+                        }
+
                         onProgress(
                             ImportCopyProgress(
                                 completedFiles: completedFiles,
                                 totalFiles: totalFiles,
                                 currentFileName: sourceURL.lastPathComponent,
-                                currentDestinationFolderName: group.computedFolderName
+                                currentDestinationFolderName: folderName
                             )
                         )
 
-                        var targetURL = destDir.appendingPathComponent(sourceURL.lastPathComponent)
+                        let ext = sourceURL.pathExtension
+                        let targetFileName = ext.isEmpty ? assignedBaseName : "\(assignedBaseName).\(ext)"
+                        var targetURL = task.destDir.appendingPathComponent(targetFileName)
 
                         if fm.fileExists(atPath: targetURL.path) {
                             if Self.filesAreIdentical(sourceURL, targetURL) {
@@ -77,8 +175,8 @@ public struct SDCardImportEngine: Sendable {
                                 totalSkippedConflict += 1
                                 failures.append(
                                     ImportCopyFailure(
-                                        fileName: sourceURL.lastPathComponent,
-                                        message: "A different file with the same name already exists in \(group.computedFolderName) — skipped to prevent overwrite."
+                                        fileName: targetFileName,
+                                        message: "A different file named \"\(targetFileName)\" already exists in \(folderName) — skipped to prevent overwrite."
                                     )
                                 )
                                 completedFiles += 1
@@ -91,6 +189,14 @@ public struct SDCardImportEngine: Sendable {
                             try fm.copyItem(at: sourceURL, to: targetURL)
                             totalCopied += 1
                             groupCopied += 1
+                            let copiedSize = Int64((try? targetURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1)
+                            if copiedSize >= 0 {
+                                if task.isRAW {
+                                    existingRAWsBySize[copiedSize, default: []].append(targetURL)
+                                } else {
+                                    existingJPEGsBySize[copiedSize, default: []].append(targetURL)
+                                }
+                            }
                         } catch {
                             failures.append(
                                 ImportCopyFailure(
@@ -107,8 +213,8 @@ public struct SDCardImportEngine: Sendable {
                 if groupCopied > 0 || groupSkippedIdentical > 0 {
                     folderSummaries.append(
                         ImportedFolderSummary(
-                            folderName: group.computedFolderName,
-                            folderURL: destDir,
+                            folderName: folderName,
+                            folderURL: rawDestDir,
                             copiedFilesCount: groupCopied,
                             skippedIdenticalCount: groupSkippedIdentical
                         )
@@ -133,6 +239,40 @@ public struct SDCardImportEngine: Sendable {
                 failures: failures
             )
         }.value
+    }
+
+    private static func indexFilesBySize(in directory: URL) -> [Int64: [URL]] {
+        let fm = FileManager.default
+        guard let contents = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return [:]
+        }
+        var index: [Int64: [URL]] = [:]
+        for url in contents {
+            guard SupportedMediaExtensions.isAllowedImageURL(url) else { continue }
+            let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard vals?.isRegularFile == true, let size = vals?.fileSize else { continue }
+            index[Int64(size), default: []].append(url)
+        }
+        return index
+    }
+
+    private static func findIdenticalFile(to sourceURL: URL, in sizeIndex: [Int64: [URL]]) -> URL? {
+        guard let sizeVal = try? sourceURL.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+            return nil
+        }
+        let size = Int64(sizeVal)
+        guard let candidates = sizeIndex[size], !candidates.isEmpty else { return nil }
+        guard let sourceHash = streamingSHA256(of: sourceURL) else { return nil }
+        for candidate in candidates {
+            if let candHash = streamingSHA256(of: candidate), candHash == sourceHash {
+                return candidate
+            }
+        }
+        return nil
     }
 
     /// Compares file sizes first (O(1)) and then streaming SHA-256 digests so even 100MB RAF files
