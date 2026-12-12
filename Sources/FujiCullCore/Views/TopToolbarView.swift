@@ -10,8 +10,15 @@ public struct TopToolbarView: View {
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                // Left: Folder controls, SD Card Import & active shoot breadcrumb
+                // Left: Sidebar toggle, Folder controls, SD Card Import, Workspace Switch & active shoot breadcrumb
                 HStack(spacing: 6) {
+                    if !viewModel.isLibraryMode && viewModel.editingRoot != nil {
+                        iconButton("sidebar.left", isActive: viewModel.showEditingFolderSidebar) {
+                            viewModel.toggleEditingFolderSidebar()
+                        }
+                        .help("Toggle Editing Folders Sidebar")
+                    }
+
                     toolbarButton(
                         title: "Folders",
                         systemImage: "folder.badge.gearshape",
@@ -19,7 +26,7 @@ public struct TopToolbarView: View {
                     ) {
                         viewModel.showFolderSetupSheet = true
                     }
-                    .help("Configure Editing & Final Roots and open shoot folder (⇧⌘F)")
+                    .help("Configure Editing & Final Roots and browse folders (⇧⌘F)")
 
                     toolbarButton(
                         title: "Import",
@@ -84,9 +91,16 @@ public struct TopToolbarView: View {
                                 .foregroundStyle(CullTheme.mutedText)
                                 .lineLimit(1)
                         }
-                    } else if let relPath = viewModel.relativeShootPath {
+                    } else if viewModel.editingRoot != nil || viewModel.currentShootFolder != nil {
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(relPath.isEmpty ? (viewModel.currentShootFolder?.lastPathComponent ?? "") : relPath)
+                            let headerTitle: String = {
+                                if let pair = viewModel.currentPair, !pair.relativeFolderPath.isEmpty {
+                                    return pair.relativeFolderPath
+                                }
+                                return viewModel.activeScopeLabel
+                            }()
+
+                            Text(headerTitle)
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(CullTheme.primaryText)
                                 .lineLimit(1)
@@ -124,12 +138,17 @@ public struct TopToolbarView: View {
                                             )
                                     }
                                 }
+                            } else {
+                                Text("\(viewModel.activeScopeLabel) · \(viewModel.pairs.count) shots")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(CullTheme.secondaryText)
+                                    .lineLimit(1)
                             }
                         }
-                        .frame(minWidth: 72, maxWidth: 170, alignment: .leading)
+                        .frame(minWidth: 72, maxWidth: 180, alignment: .leading)
                         .layoutPriority(-1)
                     } else {
-                        Text("No shoot folder")
+                        Text("Configure EDITING root")
                             .font(.system(size: 11))
                             .foregroundStyle(CullTheme.mutedText)
                             .lineLimit(1)
@@ -142,6 +161,41 @@ public struct TopToolbarView: View {
                 // Center: Culling Viewer Controls (hidden when browsing Final Photo Library)
                 if !viewModel.isLibraryMode {
                 HStack(spacing: 5) {
+                    // Lightweight Editing Media Filter (`All` vs `JPEGs` in EDITING/jpegs/)
+                    HStack(spacing: 2) {
+                        ForEach(EditingMediaFilter.allCases) { mediaFilter in
+                            let active = viewModel.editingMediaFilter == mediaFilter
+                            Button {
+                                viewModel.setEditingMediaFilter(mediaFilter)
+                            } label: {
+                                Text(mediaFilter.title)
+                                    .font(.system(size: 10.5, weight: active ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: true)
+                                    .foregroundStyle(active ? CullTheme.primaryText : CullTheme.secondaryText)
+                                    .padding(.horizontal, 6)
+                                    .frame(height: 22)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .fill(active ? CullTheme.controlActive : Color.clear)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(2)
+                    .frame(height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(CullTheme.canvasBackground)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                            )
+                    )
+                    .fixedSize(horizontal: true, vertical: true)
+                    .help("Filter Editing workspace: show All shots or only shots with a companion JPEG in EDITING/jpegs/")
+
                     toolbarButton(
                         title: "Gallery",
                         systemImage: "square.grid.2x2",
@@ -237,7 +291,7 @@ public struct TopToolbarView: View {
                     // Zoom Controls
                     HStack(spacing: 2) {
                         compactIconButton("minus") { viewModel.zoomOut() }
-                            .help("Zoom Out (-)")
+                            .help("Zoom Out (-, down to 50% of Fit)")
 
                         Button {
                             viewModel.toggleFitAndOneToOne()
@@ -289,7 +343,7 @@ public struct TopToolbarView: View {
                         .help("Adjust Canvas Background Brightness")
                     }
 
-                    if !viewModel.isLibraryMode && viewModel.currentShootFolder != nil && !viewModel.pairs.isEmpty {
+                    if !viewModel.isLibraryMode && !viewModel.pairs.isEmpty {
                         toolbarButton(
                             title: viewModel.isBuildingPreviews ? "Cancel" : "Previews",
                             systemImage: "bolt.circle",
@@ -361,7 +415,7 @@ public struct TopToolbarView: View {
                             )
                         }
                         .buttonStyle(.plain)
-                        .disabled(viewModel.pendingActionCount == 0 || viewModel.currentShootFolder == nil)
+                        .disabled(viewModel.pendingActionCount == 0 || (viewModel.editingRoot == nil && viewModel.currentShootFolder == nil))
                         .help("Review & Execute every staged file operation before touching disk")
                     }
 

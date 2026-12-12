@@ -448,6 +448,69 @@ public struct FinalLibraryView: View {
                         .buttonStyle(.plain)
                     }
 
+                    // Library Zoom Controls (- / Fit / +) matching Cull viewer
+                    HStack(spacing: 2) {
+                        Button {
+                            libraryVM.zoomOutLightbox()
+                        } label: {
+                            Image(systemName: "minus")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(CullTheme.secondaryText)
+                                .frame(width: 22, height: 26)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(CullTheme.elevatedSurface)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                                        )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Zoom Out (-, down to 50% of Fit)")
+
+                        Button {
+                            libraryVM.toggleLightboxFitAndOneToOne()
+                        } label: {
+                            Text(libraryVM.lightboxZoomDisplayLabel)
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .foregroundStyle(CullTheme.primaryText)
+                                .frame(minWidth: 38, minHeight: 26, maxHeight: 26)
+                                .padding(.horizontal, 5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(CullTheme.elevatedSurface)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                                        )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Toggle Fit-to-View / 100% 1:1 Pixel Zoom (Z)")
+
+                        Button {
+                            libraryVM.zoomInLightbox()
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(CullTheme.secondaryText)
+                                .frame(width: 22, height: 26)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(CullTheme.elevatedSurface)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                                        )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Zoom In (+)")
+                    }
+
                     Button {
                         libraryVM.toggleFilmstrip()
                     } label: {
@@ -505,11 +568,43 @@ public struct FinalLibraryView: View {
                         content: .single(decoded: libraryVM.lightboxDecodedImage),
                         transform: libraryVM.lightboxTransform,
                         backgroundColor: mainVM.nsCanvasBackgroundColor,
-                        onTransformChange: { libraryVM.lightboxTransform = $0 }
+                        onTransformChange: { libraryVM.updateLightboxTransform($0) },
+                        onFitScaleMeasured: { libraryVM.activeLightboxFitScale = $0 }
                     )
 
                     if libraryVM.isLoadingLightboxImage && libraryVM.lightboxDecodedImage == nil {
                         ProgressView()
+                    }
+
+                    if !libraryVM.lightboxTransform.isFitToView || libraryVM.isUpgradingLightboxFullRes {
+                        VStack {
+                            HStack {
+                                HStack(spacing: 6) {
+                                    Text(libraryVM.lightboxZoomDisplayLabel)
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(Color.white.opacity(0.92))
+                                    if libraryVM.isUpgradingLightboxFullRes {
+                                        Text("· Loading 1:1…")
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(Color.white.opacity(0.75))
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(Color(white: 0.10, opacity: 0.80))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .stroke(Color.white.opacity(0.25), lineWidth: 0.5)
+                                        )
+                                )
+                                Spacer()
+                            }
+                            Spacer()
+                        }
+                        .padding(10)
+                        .allowsHitTesting(false)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -441,8 +441,12 @@ struct FujiCullTests {
         vm.openShootFolder(shoot)
 
         // Mark shots 1 & 2 as a burst; shot 3 is standalone
+        let id1 = try #require(vm.pairs.first(where: { $0.localPairKey == "dscf0001" })?.id)
+        let id2 = try #require(vm.pairs.first(where: { $0.localPairKey == "dscf0002" })?.id)
+        let id3 = try #require(vm.pairs.first(where: { $0.localPairKey == "dscf0003" })?.id)
+
         vm.applyDetectedBursts([
-            BurstGroup(id: "burst-dscf0001", pairIDs: ["dscf0001", "dscf0002"], detectedByMakerNote: true)
+            BurstGroup(id: "burst-dscf0001", pairIDs: [id1, id2], detectedByMakerNote: true)
         ])
 
         let zoomed = ViewportTransform(isFitToView: false, scale: 1.5, focalPoint: CGPoint(x: 0.35, y: 0.65))
@@ -450,12 +454,12 @@ struct FujiCullTests {
         #expect(vm.jpegTransform == zoomed)
 
         // Move within SAME burst (1 -> 2): zoom & focal point MUST be preserved!
-        vm.selectPair(id: "dscf0002")
+        vm.selectPair(id: id2)
         #expect(vm.rawTransform == zoomed)
         #expect(vm.jpegTransform == zoomed)
 
         // Move OUTSIDE burst (2 -> 3): zoom MUST reset to Fit-to-View!
-        vm.selectPair(id: "dscf0003")
+        vm.selectPair(id: id3)
         #expect(vm.rawTransform.isFitToView)
         #expect(vm.jpegTransform.isFitToView)
     }
@@ -1103,5 +1107,219 @@ struct FujiCullTests {
         #expect(vm.isMaximizedViewer)
         #expect(vm.handleKeyDown(keyCode: 53, modifiers: [], characters: nil))
         #expect(!vm.isMaximizedViewer)
+    }
+
+    // MARK: - V3.2 Tests: Debounced Date Roller, Unified EDITING/ Workspace & 50% Fit Zoom
+
+    @MainActor
+    @Test func v32DateRollerDebouncesGridReloadsAndCommitsImmediatelyFromCalendar() async throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone.current
+
+        func makeItem(_ id: String, day: Int) -> ImportPhotoItem {
+            let d = cal.date(from: DateComponents(year: 2026, month: 12, day: day, hour: 12))!
+            return ImportPhotoItem(
+                id: id,
+                baseName: id,
+                rawURL: nil,
+                jpegURL: URL(fileURLWithPath: "/tmp/\(id).JPG"),
+                captureDate: d,
+                hasEXIFDate: true,
+                totalSizeBytes: 100
+            )
+        }
+
+        let vm = SDCardImportViewModel(
+            editingRoot: nil,
+            dayCutoffHour: 4,
+            scrollSpanDays: 1,
+            imagePipeline: ImageCachePipeline(),
+            onDayCutoffChanged: { _ in }
+        )
+        vm.allScannedItems = [
+            makeItem("A", day: 1),
+            makeItem("B", day: 5),
+            makeItem("C", day: 10)
+        ]
+
+        let buckets = vm.scrollBuckets
+        #expect(buckets.count == 3)
+        #expect(vm.rollerDateID == nil)
+        #expect(vm.committedDateID == nil)
+
+        // Rapidly step through intermediate dates: rollerDateID updates immediately, committedDateID does NOT reload yet!
+        vm.setRollerDateID(buckets[0].id, immediate: false)
+        #expect(vm.rollerDateID == buckets[0].id)
+        #expect(vm.committedDateID == nil)
+
+        vm.setRollerDateID(buckets[1].id, immediate: false)
+        #expect(vm.rollerDateID == buckets[1].id)
+        #expect(vm.committedDateID == nil)
+
+        // Wait past 200ms debounce -> settles directly to bucket 1 (skipping bucket 0 entirely!)
+        try await Task.sleep(nanoseconds: 280_000_000)
+        #expect(vm.committedDateID == buckets[1].id)
+        #expect(vm.filteredStep1Items.map(\.id) == ["B"])
+
+        // Calendar jump commits IMMEDIATELY with zero debounce wait!
+        vm.jumpRollerToDayKey("2026-12-10")
+        #expect(vm.rollerDateID == buckets[2].id)
+        #expect(vm.committedDateID == buckets[2].id)
+        #expect(vm.filteredStep1Items.map(\.id) == ["C"])
+    }
+
+    @MainActor
+    @Test func v32UnifiedEditingRootLoadsAllFoldersWithMultiSelectJpegsFilterAndMultiFolderExecution() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FujiCullTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        do {
+            let editingRoot = root.appendingPathComponent("EDITING", isDirectory: true)
+            let finalRoot = root.appendingPathComponent("FINAL", isDirectory: true)
+
+            let shootA = editingRoot.appendingPathComponent("2026-12-10", isDirectory: true)
+            let shootAJPEGs = editingRoot.appendingPathComponent("jpegs/2026-12-10", isDirectory: true)
+            let shootB = editingRoot.appendingPathComponent("2026-12-11", isDirectory: true) // RAW-only -> 0 JPEGs (pastel green!)
+            let shootC = editingRoot.appendingPathComponent("Japan_Trip/Day_01", isDirectory: true)
+            let shootCJPEGs = editingRoot.appendingPathComponent("jpegs/Japan_Trip/Day_01", isDirectory: true)
+
+            for dir in [finalRoot, shootA, shootAJPEGs, shootB, shootC, shootCJPEGs] {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+
+            try Data("rawA".utf8).write(to: shootA.appendingPathComponent("DSCF0001.RAF"))
+            try Data("jpgA".utf8).write(to: shootAJPEGs.appendingPathComponent("DSCF0001.JPG"))
+            try Data("rawB".utf8).write(to: shootB.appendingPathComponent("DSCF0001.RAF")) // Same filename in different shoot!
+            try Data("rawC".utf8).write(to: shootC.appendingPathComponent("DSCF0002.RAF"))
+            try Data("jpgC".utf8).write(to: shootCJPEGs.appendingPathComponent("DSCF0002.JPG"))
+
+            let suiteName = "FujiCullTest.v32Unified.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let vm = CullingViewModel(bookmarkStore: BookmarkStore(defaults: defaults))
+            vm.setFinalRoot(finalRoot)
+            vm.setEditingRoot(editingRoot)
+
+            // 1. Immediately loads entire EDITING/ root (excluding EDITING/jpegs/) with zero filename ID collision!
+            #expect(vm.selectedFolderPaths.isEmpty)
+            #expect(vm.allWorkspacePairs.count == 3)
+            #expect(vm.pairs.count == 3)
+            #expect(vm.candidateShootSummaries.count == 4) // 2026-12-10, 2026-12-11, Japan_Trip, Japan_Trip/Day_01
+
+            let summaryB = try #require(vm.candidateShootSummaries.first(where: { $0.relativePath == "2026-12-11" }))
+            #expect(summaryB.rawCount == 1)
+            #expect(summaryB.jpegCount == 0)
+            #expect(summaryB.hasZeroJPEGs)
+
+            // 2. Editing JPEGs browse filter shows ONLY shots with a companion JPEG (2 of 3)
+            vm.setEditingMediaFilter(.jpegsOnly)
+            #expect(vm.pairs.count == 2)
+            #expect(vm.pairs.allSatisfy { $0.hasJPEG })
+            vm.setEditingMediaFilter(.all)
+            #expect(vm.pairs.count == 3)
+
+            // 3. Multi-select specific folders (A + C)
+            vm.selectSingleFolder(relativePath: "2026-12-10")
+            #expect(vm.pairs.count == 1)
+            vm.toggleFolderSelection(relativePath: "Japan_Trip/Day_01")
+            #expect(vm.selectedFolderPaths == Set(["2026-12-10", "Japan_Trip/Day_01"]))
+            #expect(vm.pairs.count == 2)
+
+            // 4. Stage Keep JPEG Final on BOTH shots across two different folders
+            vm.autoAdvanceOnFlag = false
+            let pairA = try #require(vm.pairs.first(where: { $0.relativeFolderPath == "2026-12-10" }))
+            let pairC = try #require(vm.pairs.first(where: { $0.relativeFolderPath == "Japan_Trip/Day_01" }))
+
+            vm.selectPair(id: pairA.id)
+            vm.stageFlag(.keepJPEG)
+            vm.selectPair(id: pairC.id)
+            vm.stageFlag(.keepJPEG)
+
+            // Each folder's own `.cull_state.json` exists independently
+            #expect(FileManager.default.fileExists(atPath: shootA.appendingPathComponent(".cull_state.json").path))
+            #expect(FileManager.default.fileExists(atPath: shootC.appendingPathComponent(".cull_state.json").path))
+
+            // Switching to All Folders reflects the exact same staged state!
+            vm.selectAllEditingFolders()
+            #expect(vm.pendingActionCount == 2)
+            #expect(vm.decisions[pairA.id] == .keepJPEG)
+            #expect(vm.decisions[pairC.id] == .keepJPEG)
+
+            // 5. Build & execute multi-folder plan -> each photo mirrors to its own FINAL/<relativePath>/!
+            let multiPlan = vm.executionEngine.buildMultiFolderPlan(
+                editingRoot: editingRoot,
+                finalRoot: finalRoot,
+                pairs: vm.pairs,
+                decisions: vm.decisions
+            )
+            #expect(multiPlan.isMultiFolder)
+            #expect(multiPlan.folderPlans.count == 2)
+
+            let result = await vm.executionEngine.executeMultiFolder(
+                plan: multiPlan,
+                allPairs: vm.allWorkspacePairs,
+                decisions: vm.decisions,
+                conflictStrategy: .requireManualResolution,
+                editingRoot: editingRoot,
+                appendPassCounter: false,
+                deleteEmptyEditingFolder: false
+            ) { _ in }
+
+            #expect(result.allSucceeded)
+            #expect(result.movedToFinalCount == 2)
+            #expect(FileManager.default.fileExists(atPath: finalRoot.appendingPathComponent("2026-12-10/DSCF0001.JPG").path))
+            #expect(FileManager.default.fileExists(atPath: finalRoot.appendingPathComponent("Japan_Trip/Day_01/DSCF0002.JPG").path))
+            // Both emptied mirrored JPEG folders were pruned while EDITING/jpegs/ remains intact
+            #expect(!FileManager.default.fileExists(atPath: shootAJPEGs.path))
+            #expect(!FileManager.default.fileExists(atPath: shootCJPEGs.path))
+            #expect(FileManager.default.fileExists(atPath: editingRoot.appendingPathComponent("jpegs").path))
+        }
+    }
+
+    @MainActor
+    @Test func v32ZoomOutTo50PercentFitEverywhereAndLibraryZoomControls() throws {
+        let fitScale: CGFloat = 0.40
+        let minAllowed = ViewportTransform.minAllowedScale(forFitScale: fitScale)
+        #expect(abs(minAllowed - 0.20) < 0.0001)
+
+        // Stepping zoomOut from Fit goes below 1.0× Fit all the way to 50% of Fit and centers pan!
+        var transform = ViewportTransform.fit
+        for _ in 0..<10 {
+            transform = transform.zoomedOut(fitScale: fitScale)
+        }
+        #expect(!transform.isFitToView)
+        #expect(abs(transform.scale - 0.20) < 0.0001)
+        #expect(transform.focalPoint == CGPoint(x: 0.5, y: 0.5))
+        #expect(transform.displayLabel(forFitScale: fitScale) == "50% Fit")
+
+        // Verify CullingViewModel zoomOut from Fit works down to 50% Fit
+        let suiteName = "FujiCullTest.v32Zoom.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let vm = CullingViewModel(bookmarkStore: BookmarkStore(defaults: defaults))
+        vm.activeFitScale = fitScale
+        vm.zoomOut()
+        #expect(!vm.rawTransform.isFitToView)
+        #expect(vm.rawTransform.scale < fitScale)
+        #expect(vm.rawTransform.scale >= minAllowed)
+        #expect(vm.rawTransform.focalPoint == CGPoint(x: 0.5, y: 0.5))
+        // Split mirror sync keeps JPEG transform identical at sub-Fit zoom
+        #expect(vm.jpegTransform == vm.rawTransform)
+
+        // Verify FinalLibraryViewModel zoomOut/zoomIn/toggleFit works down to 50% Fit
+        vm.libraryViewModel.activeLightboxFitScale = fitScale
+        vm.libraryViewModel.zoomOutLightbox()
+        #expect(!vm.libraryViewModel.lightboxTransform.isFitToView)
+        #expect(vm.libraryViewModel.lightboxTransform.scale < fitScale)
+        #expect(vm.libraryViewModel.lightboxTransform.focalPoint == CGPoint(x: 0.5, y: 0.5))
+
+        vm.libraryViewModel.toggleLightboxFitAndOneToOne()
+        #expect(vm.libraryViewModel.lightboxTransform.isFitToView)
+        vm.libraryViewModel.toggleLightboxFitAndOneToOne()
+        #expect(vm.libraryViewModel.lightboxTransform == .oneToOne)
     }
 }

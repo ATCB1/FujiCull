@@ -133,16 +133,60 @@ public struct FolderScanner: Sendable {
             }
         }
 
+        let canonicalShoot = PathMirrorService.canonicalDirectoryURL(shootFolder)
+        let relPath: String = {
+            guard let editingRoot else { return "" }
+            return PathMirrorService.relativePath(from: editingRoot, to: canonicalShoot) ?? ""
+        }()
+
         let pairs: [PhotoPair] = groups.map { key, builder in
             PhotoPair(
-                id: key,
+                id: PhotoPair.makeGlobalID(relativeFolderPath: relPath, localPairKey: key),
                 baseName: builder.displayBaseName,
                 rawURL: builder.rawURL,
-                jpegURL: builder.jpegURL
+                jpegURL: builder.jpegURL,
+                localPairKey: key,
+                shootFolderURL: canonicalShoot,
+                relativeFolderPath: relPath
             )
         }
 
         return pairs.sorted(by: Self.deterministicSort)
+    }
+
+    /// Recursively scans the entire `editingRoot` (strictly excluding `EDITING/jpegs/` and legacy `JPEG/`),
+    /// returning every shoot folder's `ShootFolderSummary` and all paired `PhotoPair` items sorted naturally
+    /// by shoot folder relative path and filename (`localizedStandardCompare`).
+    public func scanAllShoots(inside editingRoot: URL) -> (summaries: [ShootFolderSummary], pairs: [PhotoPair]) {
+        let canonicalRoot = PathMirrorService.canonicalDirectoryURL(editingRoot)
+        let folders = listCandidateShootFolders(inside: canonicalRoot)
+
+        var summaries: [ShootFolderSummary] = []
+        var allPairs: [PhotoPair] = []
+
+        // Check if loose image files exist directly inside `editingRoot` itself
+        if let rootPairs = try? scan(shootFolder: canonicalRoot, editingRoot: canonicalRoot), !rootPairs.isEmpty {
+            allPairs.append(contentsOf: rootPairs)
+        }
+
+        for folder in folders {
+            let rel = PathMirrorService.relativePath(from: canonicalRoot, to: folder) ?? folder.lastPathComponent
+            let scanned = (try? scan(shootFolder: folder, editingRoot: canonicalRoot)) ?? []
+            let rawCount = scanned.reduce(into: 0) { if $1.hasRAW { $0 += 1 } }
+            let jpegCount = scanned.reduce(into: 0) { if $1.hasJPEG { $0 += 1 } }
+
+            summaries.append(
+                ShootFolderSummary(
+                    url: folder,
+                    relativePath: rel.isEmpty ? folder.lastPathComponent : rel,
+                    rawCount: rawCount,
+                    jpegCount: jpegCount
+                )
+            )
+            allPairs.append(contentsOf: scanned)
+        }
+
+        return (summaries, allPairs)
     }
 
     /// Recursively discovers shoot folders inside `editingRoot`, completely excluding the visible

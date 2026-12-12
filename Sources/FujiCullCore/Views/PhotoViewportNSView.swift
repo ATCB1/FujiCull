@@ -512,13 +512,19 @@ public final class PhotoViewportNSView: NSView {
         let oldRect = currentTransform.imageRect(imageSizePt: baseSize, viewportSizePt: bounds.size)
 
         let rawNewScale = oldScale * factor
-        let clampedNewScale = min(max(rawNewScale, ViewportTransform.minScale), ViewportTransform.maxScale)
+        let minAllowed = ViewportTransform.minAllowedScale(forFitScale: fit)
+        let clampedNewScale = min(max(rawNewScale, minAllowed), ViewportTransform.maxScale)
 
-        if factor < 1.0 && clampedNewScale <= fit * 1.01 {
-            let snapped = ViewportTransform.fit
-            currentTransform = snapped
+        // Whenever scale is <= 1.0× Fit, keep pan re-centered at (0.5, 0.5) over the canvas background.
+        if clampedNewScale <= fit {
+            let updated = ViewportTransform(
+                isFitToView: false,
+                scale: clampedNewScale,
+                focalPoint: CGPoint(x: 0.5, y: 0.5)
+            )
+            currentTransform = updated
             layoutImageLayers()
-            onTransformChange?(snapped)
+            onTransformChange?(updated)
             updateCursor(for: anchor)
             return
         }

@@ -19,14 +19,16 @@ public final class FinalLibraryViewModel: ObservableObject {
     @Published public var sortNewestFirst: Bool = true
     @Published public var thumbnailWidth: Double = 200
 
-    // Lightbox Detail View
+    // Lightbox Detail View (with full Zoom/Pan down to 50% Fit + Lazy 1:1 Full-Res Decode)
     @Published public var lightboxItemID: String?
     @Published public var lightboxDecodedImage: DecodedPhotoImage?
     @Published public var isLoadingLightboxImage: Bool = false
+    @Published public var isUpgradingLightboxFullRes: Bool = false
     @Published public var lightboxTransform: ViewportTransform = .fit
     @Published public var lightboxMetadata: PhotoMetadata?
     @Published public var showLightboxInspector: Bool = true
     @Published public var isFilmstripVisible: Bool = true
+    public var activeLightboxFitScale: CGFloat = 0.4
 
     public let imagePipeline: ImageCachePipeline
     private let scanner: FinalLibraryScanner
@@ -34,6 +36,7 @@ public final class FinalLibraryViewModel: ObservableObject {
 
     private var scanTask: Task<Void, Never>?
     private var lightboxLoadTask: Task<Void, Never>?
+    private var lightboxFullResTask: Task<Void, Never>?
 
     public init(
         imagePipeline: ImageCachePipeline,
@@ -206,7 +209,12 @@ public final class FinalLibraryViewModel: ObservableObject {
             ?? allItems.first(where: { $0.id == lightboxItemID })
     }
 
+    public var lightboxZoomDisplayLabel: String {
+        lightboxTransform.displayLabel(forFitScale: activeLightboxFitScale)
+    }
+
     public func openLightbox(for item: LibraryPhotoItem) {
+        cancelInFlightLightboxFullRes()
         lightboxItemID = item.id
         lightboxTransform = .fit
         loadLightboxAssets(for: item)
@@ -214,10 +222,91 @@ public final class FinalLibraryViewModel: ObservableObject {
 
     public func closeLightbox() {
         lightboxLoadTask?.cancel()
+        cancelInFlightLightboxFullRes()
         lightboxItemID = nil
         lightboxDecodedImage = nil
         lightboxMetadata = nil
         lightboxTransform = .fit
+    }
+
+    public func updateLightboxTransform(_ transform: ViewportTransform) {
+        lightboxTransform = transform
+        triggerLazyLightboxFullResIfNeeded()
+    }
+
+    public func zoomInLightbox() {
+        let next = lightboxTransform.zoomedIn(fitScale: activeLightboxFitScale)
+        updateLightboxTransform(next)
+    }
+
+    public func zoomOutLightbox() {
+        let next = lightboxTransform.zoomedOut(fitScale: activeLightboxFitScale)
+        updateLightboxTransform(next)
+    }
+
+    public func toggleLightboxFitAndOneToOne() {
+        let target: ViewportTransform = lightboxTransform.isFitToView ? .oneToOne : .fit
+        updateLightboxTransform(target)
+    }
+
+    public func resetLightboxZoomToFit() {
+        updateLightboxTransform(.fit)
+    }
+
+    private func cancelInFlightLightboxFullRes() {
+        lightboxFullResTask?.cancel()
+        lightboxFullResTask = nil
+        isUpgradingLightboxFullRes = false
+        imagePipeline.cancelInFlightFullResolutionDecodes()
+    }
+
+    private func triggerLazyLightboxFullResIfNeeded() {
+        guard let item = currentLightboxItem,
+              let decoded = lightboxDecodedImage,
+              !decoded.coversFullResolution,
+              !lightboxTransform.isFitToView else {
+            return
+        }
+        let renderedPixelWidth = decoded.nativePixelSize.width * lightboxTransform.scale
+        guard renderedPixelWidth > CGFloat(decoded.image.width) * 1.05 else {
+            return
+        }
+
+        if let cachedFull = imagePipeline.cachedFullImage(
+            for: item.url,
+            role: item.imageRole,
+            lensCorrectionEnabled: true
+        ) {
+            lightboxDecodedImage = cachedFull
+            isUpgradingLightboxFullRes = false
+            return
+        }
+
+        guard lightboxFullResTask == nil else { return }
+        isUpgradingLightboxFullRes = true
+        let expectedID = item.id
+        let pipeline = imagePipeline
+
+        lightboxFullResTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let full = try await pipeline.loadFullResolutionImage(
+                    for: item.url,
+                    role: item.imageRole,
+                    lensCorrectionEnabled: true,
+                    priority: .userInitiated
+                )
+                guard !Task.isCancelled, self.lightboxItemID == expectedID else { return }
+                self.lightboxDecodedImage = full
+                self.isUpgradingLightboxFullRes = false
+                self.lightboxFullResTask = nil
+            } catch {
+                if !Task.isCancelled, self.lightboxItemID == expectedID {
+                    self.isUpgradingLightboxFullRes = false
+                    self.lightboxFullResTask = nil
+                }
+            }
+        }
     }
 
     public func selectPreviousLightbox() {
@@ -296,6 +385,7 @@ public final class FinalLibraryViewModel: ObservableObject {
             guard !Task.isCancelled, let self, self.lightboxItemID == expectedID else { return }
             if let decoded {
                 self.lightboxDecodedImage = decoded
+                self.triggerLazyLightboxFullResIfNeeded()
             }
             self.lightboxMetadata = meta
             self.isLoadingLightboxImage = false

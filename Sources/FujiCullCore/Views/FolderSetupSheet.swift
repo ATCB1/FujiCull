@@ -139,6 +139,13 @@ public struct FolderSetupSheet: View {
                         .font(.system(size: 10.5))
                         .foregroundStyle(Color(red: 138.0 / 255.0, green: 204.0 / 255.0, blue: 158.0 / 255.0))
                     Spacer()
+                    if let editingRoot {
+                        Button("All Editing Folders") {
+                            onOpenShootFolder(editingRoot)
+                            dismiss()
+                        }
+                        .controlSize(.small)
+                    }
                     Button {
                         if let picked = pickDirectory(
                             title: "Select Shoot Folder Inside Editing Root",

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Confirmation, conflict-resolution, live-progress, and post-run summary sheet for batch execution.
+/// Confirmation, conflict-resolution, live-progress, and post-run summary sheet for single- or multi-folder batch execution.
 public struct ReviewExecuteSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject public var viewModel: CullingViewModel
@@ -14,11 +14,11 @@ public struct ReviewExecuteSheet: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            if let result = viewModel.executionResult {
+            if let result = viewModel.multiExecutionResult {
                 postRunSummaryView(result: result)
             } else if viewModel.isExecutingBatch {
                 executingProgressView
-            } else if let plan = viewModel.activeExecutionPlan {
+            } else if let plan = viewModel.activeMultiExecutionPlan {
                 reviewPlanView(plan: plan)
             } else {
                 Text("No execution plan available.")
@@ -26,22 +26,24 @@ public struct ReviewExecuteSheet: View {
             }
         }
         .padding(22)
-        .frame(width: 660)
+        .frame(width: 680)
         .background(CullTheme.surfaceBackground)
         .preferredColorScheme(viewModel.appearanceMode.preferredColorScheme)
         .interactiveDismissDisabled(viewModel.isExecutingBatch)
     }
 
-    // MARK: - Phase 1: Confirmation & Pre-Flight Review
+    // MARK: - Phase 1: Confirmation & Pre-Flight Review (Single or Multi-Folder)
 
     @ViewBuilder
-    private func reviewPlanView(plan: ExecutionPlan) -> some View {
+    private func reviewPlanView(plan: MultiFolderExecutionPlan) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 3) {
-                Text("Review & Execute Staged Actions")
+                Text(plan.isMultiFolder
+                     ? "Review & Execute Across \(plan.folderPlans.count) Shoot Folders"
+                     : "Review & Execute Staged Actions")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(CullTheme.primaryText)
-                Text("Nothing has been moved or deleted yet. Verify the destinations and counts below before executing.")
+                Text("Nothing has been moved or deleted yet. Verify every shoot folder's destination and counts below before executing.")
                     .font(.system(size: 12))
                     .foregroundStyle(CullTheme.secondaryText)
             }
@@ -50,7 +52,8 @@ public struct ReviewExecuteSheet: View {
 
         Divider().overlay(CullTheme.hairlineBorder)
 
-        // Exact Operation Summary Cards
+        // Exact Aggregate Operation Summary Cards
+        let singlePlan = plan.folderPlans.count == 1 ? plan.folderPlans.first : nil
         VStack(spacing: 8) {
             summaryRow(
                 icon: "arrow.right.doc.on.clipboard",
@@ -58,16 +61,18 @@ public struct ReviewExecuteSheet: View {
                 title: "Move JPEGs to FINAL",
                 count: plan.jpegsMovingToFinalCount,
                 unit: plan.jpegsMovingToFinalCount == 1 ? "JPEG" : "JPEGs",
-                pathDetail: plan.finalDestinationDirectory?.path ?? "Final Root not configured"
+                pathDetail: singlePlan?.finalDestinationDirectory?.path
+                    ?? (viewModel.finalRoot.map { "\($0.path)/<relativePath>/" } ?? "Final Root not configured")
             )
 
             summaryRow(
                 icon: "tray.and.arrow.down",
                 accent: CullFlag.keepJPEGMisc.badgeColor,
-                title: "Export to FINAL/…/misc/ (JPEG Misc + RAW→JPEG 3–4 MB)",
+                title: "Export to FINAL/…/misc/ (JPEG Misc + RAW→JPEG)",
                 count: plan.totalExportsToMiscCount,
                 unit: miscCountDetail(plan: plan),
-                pathDetail: plan.miscDestinationDirectory?.path ?? "Final Root not configured"
+                pathDetail: singlePlan?.miscDestinationDirectory?.path
+                    ?? (viewModel.finalRoot.map { "\($0.path)/<relativePath>/misc/" } ?? "Final Root not configured")
             )
 
             summaryRow(
@@ -76,18 +81,19 @@ public struct ReviewExecuteSheet: View {
                 title: plan.jpegsMovingToLocalJPEGCount > 0
                     ? "Keep Both (EDITING/jpegs/ · \(plan.jpegsMovingToLocalJPEGCount) legacy move)"
                     : "Keep Both (already in EDITING/jpegs/ — no move)",
-                count: plan.keepBothPairIDs.count,
-                unit: plan.keepBothPairIDs.count == 1 ? "pair" : "pairs",
-                pathDetail: plan.localJPEGDirectory.path
+                count: plan.keepBothTotalCount,
+                unit: plan.keepBothTotalCount == 1 ? "pair" : "pairs",
+                pathDetail: singlePlan?.localJPEGDirectory.path
+                    ?? (viewModel.editingRoot.map { "\($0.path)/jpegs/<relativePath>/" } ?? "EDITING/jpegs/")
             )
 
             summaryRow(
                 icon: "checkmark.shield",
                 accent: CullFlag.keepRAW.badgeColor,
-                title: "Keep RAWs in editing folder",
+                title: "Keep RAWs in editing folders",
                 count: plan.rawsStayingCount,
                 unit: plan.rawsStayingCount == 1 ? "RAW" : "RAWs",
-                pathDetail: plan.shootFolder.path
+                pathDetail: singlePlan?.shootFolder.path ?? (viewModel.editingRoot?.path ?? "EDITING/")
             )
 
             summaryRow(
@@ -98,6 +104,51 @@ public struct ReviewExecuteSheet: View {
                 unit: plan.totalFilesMovingToTrashCount == 1 ? "file" : "files",
                 pathDetail: trashBreakdownText(plan: plan)
             )
+        }
+
+        // Per-Shoot Folder Breakdown when staging spans multiple shoot folders
+        if plan.isMultiFolder {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Per-Shoot Destination Breakdown (\(plan.folderPlans.count) folders)")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(CullTheme.primaryText)
+
+                ScrollView {
+                    VStack(spacing: 5) {
+                        ForEach(plan.folderPlans, id: \.shootFolder.path) { fPlan in
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(fPlan.relativePath.isEmpty ? fPlan.shootFolder.lastPathComponent : fPlan.relativePath)
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(CullTheme.primaryText)
+                                    if let finalDest = fPlan.finalDestinationDirectory {
+                                        Text("→ \(finalDest.path)")
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundStyle(CullTheme.secondaryText)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
+                                Spacer()
+                                Text(perFolderCountSummary(fPlan))
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(CullTheme.secondaryText)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(CullTheme.canvasBackground)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                                    )
+                            )
+                        }
+                    }
+                }
+                .frame(maxHeight: 135)
+            }
         }
 
         // Blocking Errors (e.g., Final Root missing)
@@ -209,7 +260,7 @@ public struct ReviewExecuteSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)
                 }
-                .frame(maxHeight: 130)
+                .frame(maxHeight: 120)
                 .background(
                     RoundedRectangle(cornerRadius: 5)
                         .fill(CullTheme.canvasBackground)
@@ -225,17 +276,23 @@ public struct ReviewExecuteSheet: View {
 
         // Post-execution folder automation preview
         if viewModel.appendPassCounterOnExecute || viewModel.deleteEmptyEditingFolders {
-            let nextPassName = PathMirrorService.incrementingPassSuffix(ofFolderName: plan.shootFolder.lastPathComponent)
             VStack(alignment: .leading, spacing: 3) {
                 if viewModel.deleteEmptyEditingFolders {
-                    Text("• If no images remain in this editing folder afterward, the empty folder will be moved to macOS Trash.")
+                    Text("• Any editing folder with zero images remaining afterward will be moved to macOS Trash.")
                         .font(.system(size: 10.5))
                         .foregroundStyle(CullTheme.secondaryText)
                 }
                 if viewModel.appendPassCounterOnExecute {
-                    Text("• If images remain, this folder will be renamed to \"\(nextPassName)\" (toggleable in Settings).")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(CullTheme.secondaryText)
+                    if let single = singlePlan {
+                        let nextPassName = PathMirrorService.incrementingPassSuffix(ofFolderName: single.shootFolder.lastPathComponent)
+                        Text("• If images remain, this folder will be renamed to \"\(nextPassName)\" (toggleable in Settings).")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(CullTheme.secondaryText)
+                    } else {
+                        Text("• Each affected shoot folder with remaining images will increment its pass counter (`1P`, `2P`, …).")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(CullTheme.secondaryText)
+                    }
                 }
             }
             .padding(8)
@@ -271,7 +328,7 @@ public struct ReviewExecuteSheet: View {
         }
     }
 
-    private func canExecute(plan: ExecutionPlan) -> Bool {
+    private func canExecute(plan: MultiFolderExecutionPlan) -> Bool {
         guard !plan.isEmpty, !plan.hasBlockingErrors else { return false }
         if plan.hasConflicts && conflictStrategy == .requireManualResolution {
             return false
@@ -310,7 +367,7 @@ public struct ReviewExecuteSheet: View {
     // MARK: - Phase 3: Post-Run Summary
 
     @ViewBuilder
-    private func postRunSummaryView(result: BatchExecutionResult) -> some View {
+    private func postRunSummaryView(result: MultiFolderBatchExecutionResult) -> some View {
         HStack(spacing: 10) {
             Image(systemName: result.allSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .font(.system(size: 24))
@@ -320,11 +377,11 @@ public struct ReviewExecuteSheet: View {
                 Text(result.allSucceeded ? "Batch Execution Complete" : "Completed with Warnings or Errors")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(CullTheme.primaryText)
-                Text(result.stateFileRemoved
-                     ? "Folder refreshed and .cull_state.json cleaned up."
+                Text(result.allStateFilesRemoved
+                     ? "Workspace refreshed and .cull_state.json files cleaned up."
                      : (result.allSucceeded
-                        ? "Folder refreshed. Confirmed Keep Both flags saved in .cull_state.json."
-                        : "Folder refreshed. Unfinished items remain staged in .cull_state.json."))
+                        ? "Workspace refreshed. Confirmed Keep Both flags saved per folder."
+                        : "Workspace refreshed. Unfinished items remain staged in .cull_state.json."))
                     .font(.system(size: 12))
                     .foregroundStyle(CullTheme.secondaryText)
             }
@@ -347,20 +404,24 @@ public struct ReviewExecuteSheet: View {
                 count: result.confirmedKeepBothCount,
                 accent: CullFlag.keepBoth.badgeColor
             )
-            resultMetricRow("RAWs kept in editing folder", count: result.rawsKeptInPlaceCount, accent: CullFlag.keepRAW.badgeColor)
+            resultMetricRow("RAWs kept in editing folders", count: result.rawsKeptInPlaceCount, accent: CullFlag.keepRAW.badgeColor)
             resultMetricRow("Files moved to macOS Trash", count: result.movedToTrashCount, accent: CullFlag.discard.badgeColor)
             if result.skippedCount > 0 {
                 resultMetricRow("Skipped operations", count: result.skippedCount, accent: CullTheme.secondaryText)
             }
         }
 
-        if let folderNote = result.folderPostActionNote {
-            HStack(spacing: 8) {
-                Image(systemName: result.deletedEmptyShootFolder ? "trash.circle.fill" : "folder.badge.gearshape")
-                    .foregroundStyle(result.deletedEmptyShootFolder ? CullFlag.discard.badgeColor : CullFlag.keepRAW.badgeColor)
-                Text(folderNote)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(CullTheme.primaryText)
+        if !result.folderNotes.isEmpty {
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(Array(result.folderNotes.enumerated()), id: \.offset) { _, entry in
+                    HStack(spacing: 8) {
+                        Image(systemName: entry.deletedEmpty ? "trash.circle.fill" : "folder.badge.gearshape")
+                            .foregroundStyle(entry.deletedEmpty ? CullFlag.discard.badgeColor : CullFlag.keepRAW.badgeColor)
+                        Text(entry.note)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(CullTheme.primaryText)
+                    }
+                }
             }
             .padding(9)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -417,6 +478,16 @@ public struct ReviewExecuteSheet: View {
     }
 
     // MARK: - Helpers
+
+    private func perFolderCountSummary(_ plan: ExecutionPlan) -> String {
+        var parts: [String] = []
+        if plan.jpegsMovingToFinalCount > 0 { parts.append("\(plan.jpegsMovingToFinalCount) final") }
+        if plan.totalExportsToMiscCount > 0 { parts.append("\(plan.totalExportsToMiscCount) misc") }
+        if !plan.keepBothPairIDs.isEmpty { parts.append("\(plan.keepBothPairIDs.count) both") }
+        if plan.rawsStayingCount > 0 && plan.keepBothPairIDs.isEmpty { parts.append("\(plan.rawsStayingCount) raw") }
+        if plan.totalFilesMovingToTrashCount > 0 { parts.append("\(plan.totalFilesMovingToTrashCount) trash") }
+        return parts.joined(separator: " · ")
+    }
 
     private func summaryRow(
         icon: String,
@@ -487,22 +558,22 @@ public struct ReviewExecuteSheet: View {
         )
     }
 
-    private func miscCountDetail(plan: ExecutionPlan) -> String {
+    private func miscCountDetail(plan: MultiFolderExecutionPlan) -> String {
         if plan.totalExportsToMiscCount == 0 { return "JPEGs" }
         var parts: [String] = []
         if plan.jpegsMovingToMiscUntouchedCount > 0 {
             parts.append("\(plan.jpegsMovingToMiscUntouchedCount) direct")
         }
         if plan.jpegsCompressingToMiscCount > 0 {
-            parts.append("\(plan.jpegsCompressingToMiscCount) JPEG→3-4MB")
+            parts.append("\(plan.jpegsCompressingToMiscCount) JPEG→misc")
         }
         if plan.rawsConvertingToMiscCount > 0 {
-            parts.append("\(plan.rawsConvertingToMiscCount) RAW→3-4MB")
+            parts.append("\(plan.rawsConvertingToMiscCount) RAW→misc")
         }
         return parts.joined(separator: ", ")
     }
 
-    private func miscResultSummaryLabel(result: BatchExecutionResult) -> String {
+    private func miscResultSummaryLabel(result: MultiFolderBatchExecutionResult) -> String {
         var details: [String] = []
         if result.compressedToMiscCount > 0 {
             details.append("\(result.compressedToMiscCount) JPEG compressed")
@@ -516,12 +587,12 @@ public struct ReviewExecuteSheet: View {
         return "Exported to FINAL/…/misc/ (\(details.joined(separator: ", ")))"
     }
 
-    private func trashBreakdownText(plan: ExecutionPlan) -> String {
+    private func trashBreakdownText(plan: MultiFolderExecutionPlan) -> String {
         if plan.totalFilesMovingToTrashCount == 0 {
             return "No files will be trashed"
         }
         let extraOrig = plan.jpegsCompressingToMiscCount > 0
-            ? " + \(plan.jpegsCompressingToMiscCount) original >4 MB Misc JPEG\(plan.jpegsCompressingToMiscCount == 1 ? "" : "s")"
+            ? " + \(plan.jpegsCompressingToMiscCount) original Misc JPEG\(plan.jpegsCompressingToMiscCount == 1 ? "" : "s")"
             : ""
         return "\(plan.rawsMovingToTrashCount) RAW + \(plan.jpegsMovingToTrashCount) JPEG\(extraOrig) → macOS Trash"
     }

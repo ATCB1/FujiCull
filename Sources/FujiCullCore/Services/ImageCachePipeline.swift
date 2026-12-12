@@ -221,6 +221,13 @@ public final class ImageCachePipeline: Sendable {
         }
     }
 
+    /// Immediately cancels all in-flight thumbnail decoding tasks (e.g., when switching dates in the Importer).
+    public func cancelAllThumbnailLoads() {
+        Task {
+            await coordinator.cancelAllThumbnails()
+        }
+    }
+
     /// Fast thumbnail loader for filmstrip & Gallery View.
     public func loadThumbnail(for url: URL, maxPixelSize: Int = 360) async -> CGImage? {
         if let hit = cachedThumbnail(for: url, maxPixelSize: maxPixelSize) {
@@ -604,5 +611,12 @@ private actor DecodeCoordinator {
             task.cancel()
         }
         inFlightFull.removeAll()
+    }
+
+    func cancelAllThumbnails() {
+        for (_, task) in inFlightThumbnails {
+            task.cancel()
+        }
+        inFlightThumbnails.removeAll()
     }
 }

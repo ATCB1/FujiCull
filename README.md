@@ -2,7 +2,18 @@
 
 Native macOS 14+ photo culling, Final Photo Library browser, and SD-card importing application built in Swift and SwiftUI (Swift Package Manager, zero third-party dependencies) for comparing and sorting Fujifilm RAW+JPEG pairs prior to editing in Lightroom Classic.
 
-## Key Features (V3.1)
+## Key Features (V3.2)
+
+- **Unified `EDITING/` Root Workspace & Multi-Folder Culling**:
+  - Automatically loads your entire configured `EDITING/` root on launch (excluding `EDITING/jpegs/`), pairing RAWs with `EDITING/jpegs/<relativePath>/` (and legacy JPEGs) using natural Finder sorting (`localizedStandardCompare`).
+  - **Collapsible Shoot Folder Sidebar** with **All Editing Folders** at the top, exact RAW & JPEG counts per shoot, pastel sage green tint for 0-JPEG shoots, and click / `⌘`-click multi-folder selection.
+  - Lightweight **`All | JPEGs`** browse filter in Editing mode to view only shots with companion JPEGs, grouped by shoot folder headers in Gallery View.
+  - Per-folder `.cull_state.json` persistence and multi-folder **Review & Execute** mirroring every photo to its own `FINAL/<relativePath>/`, `FINAL/<relativePath>/misc/`, or `EDITING/jpegs/<relativePath>/`.
+- **Full Library Zoom/Pan & 50% Fit Zoom Everywhere**:
+  - Zoom out smoothly down to **50% of Fit (`0.5× Fit`)** across all Cull (Single, Split, Wipe) and Final Library viewers via `-`, toolbar controls, or trackpad pinch-out, automatically re-centering pan at `<= 1.0× Fit`.
+  - Full zoom/pan (`+`/`-`/`Z`, pinch, scroll-wheel zoom, clamped click-drag pan) and lazy 1:1 full-resolution decoding inside the **Final Photo Library** lightbox.
+- **Centered Vertical Date Roller & Debounced Importer Grid (`⌘I`)**:
+  - Mathematically centered 3-row (`132pt` / `44pt` per row) vertical Date Roller with `▶ ... ◀` framing for both scrolling and ▲/▼ stepping, plus 200ms debounced grid settlement that cancels in-flight thumbnail decodes on date changes.
 
 - **Strict Image-Only Import Allowlist**: Both SD card scanning and file copying enforce a strict case-insensitive image allowlist (`raf`, `cr2`, `cr3`, `arw`, `nef`, `dng`, `jpg`, `jpeg`) so `.MOV`, `.MP4`, `.M4V`, `.AVI`, `.MTS`, `.THM`, `.XMP`, and all other non-image files are never displayed, paired, or copied.
 - **Visible `EDITING/jpegs/` Mirrored Architecture**:

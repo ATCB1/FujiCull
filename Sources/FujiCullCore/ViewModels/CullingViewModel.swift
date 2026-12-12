@@ -12,7 +12,15 @@ public final class CullingViewModel: ObservableObject {
     @Published public var candidateShootFolders: [URL] = []
     @Published public var candidateShootSummaries: [ShootFolderSummary] = []
 
-    // MARK: - Scanned Pairs & Selection
+    // MARK: - Unified EDITING/ Workspace & Scanned Pairs
+    /// All photo pairs discovered across the entire configured `EDITING/` root (excluding `EDITING/jpegs/`).
+    @Published public var allWorkspacePairs: [PhotoPair] = []
+    /// Relative folder paths selected in the Editing sidebar (`[]` = All Editing Folders).
+    @Published public var selectedFolderPaths: Set<String> = []
+    @Published public var showEditingFolderSidebar: Bool = true
+    /// Optional browse filter inside the unified Editing workspace (`All` vs `JPEGs`).
+    @Published public var editingMediaFilter: EditingMediaFilter = .all
+    /// Pairs visible in the current folder scope + media filter (drives filmstrip, gallery, and viewer).
     @Published public var pairs: [PhotoPair] = []
     @Published public var selectedPairID: String?
 
@@ -97,12 +105,14 @@ public final class CullingViewModel: ObservableObject {
     @Published public var isMirrorZoomPanEnabled: Bool = true
     public var activeFitScale: CGFloat = 0.4
 
-    // MARK: - Review & Batch Execution
+    // MARK: - Review & Batch Execution (Single- or Multi-Folder)
     @Published public var showReviewSheet: Bool = false
     @Published public var activeExecutionPlan: ExecutionPlan?
+    @Published public var activeMultiExecutionPlan: MultiFolderExecutionPlan?
     @Published public var isExecutingBatch: Bool = false
     @Published public var executionProgress: ExecutionProgress?
     @Published public var executionResult: BatchExecutionResult?
+    @Published public var multiExecutionResult: MultiFolderBatchExecutionResult?
 
     // MARK: - Sheets & Popovers
     @Published public var showFolderSetupSheet: Bool = false
@@ -203,12 +213,8 @@ public final class CullingViewModel: ObservableObject {
         self.editingRoot = bookmarkStore.loadEditingRoot()
         self.finalRoot = bookmarkStore.loadFinalRoot()
 
-        refreshCandidateShootFolders()
-
-        if let savedShoot = bookmarkStore.loadLastShootFolder(),
-           let root = self.editingRoot,
-           PathMirrorService.isValidShootFolder(savedShoot, editingRoot: root) {
-            openShootFolder(savedShoot, showErrorOnFailure: false)
+        if self.editingRoot != nil {
+            loadEditingWorkspace(preservingSelection: false)
         }
     }
 
@@ -233,16 +239,38 @@ public final class CullingViewModel: ObservableObject {
     }
 
     public var relativeShootPath: String? {
+        if let pair = currentPair, !pair.relativeFolderPath.isEmpty {
+            return pair.relativeFolderPath
+        }
         guard let editingRoot, let currentShootFolder else { return nil }
         return PathMirrorService.relativePath(from: editingRoot, to: currentShootFolder)
     }
 
+    public var activeScopeLabel: String {
+        if selectedFolderPaths.isEmpty {
+            return "All Editing Folders"
+        }
+        if selectedFolderPaths.count == 1, let only = selectedFolderPaths.first {
+            return only
+        }
+        return "\(selectedFolderPaths.count) Shoot Folders"
+    }
+
+    public var isViewingMultipleFolders: Bool {
+        if selectedFolderPaths.isEmpty {
+            return candidateShootSummaries.count > 1
+        }
+        return selectedFolderPaths.count > 1
+    }
+
     public var mirroredFinalDirectory: URL? {
-        guard let editingRoot, let finalRoot, let currentShootFolder else { return nil }
+        guard let editingRoot, let finalRoot else { return nil }
+        let targetShoot = currentPair?.shootFolderURL ?? currentShootFolder
+        guard let targetShoot else { return nil }
         return try? PathMirrorService.mirroredFinalDirectory(
             editingRoot: editingRoot,
             finalRoot: finalRoot,
-            shootFolder: currentShootFolder
+            shootFolder: targetShoot
         )
     }
 
@@ -274,14 +302,25 @@ public final class CullingViewModel: ObservableObject {
         return confirmedKeepBothIDs.contains(selectedPairID) ? .keepBoth : nil
     }
 
-    public var pendingActionCount: Int { decisions.count }
+    /// Pending staged actions within the currently active folder/filter scope.
+    public var pendingActionCount: Int {
+        let activeIDs = Set(pairs.map(\.id))
+        return decisions.keys.reduce(into: 0) { if activeIDs.contains($1) { $0 += 1 } }
+    }
+
+    public func pendingActionCount(inRelativeFolder relativePath: String) -> Int {
+        let prefix = "\(relativePath.lowercased())::"
+        return decisions.keys.reduce(into: 0) { count, key in
+            if key.hasPrefix(prefix) { count += 1 }
+        }
+    }
+
     public var canUndo: Bool { !undoStack.isEmpty }
     public var canRedo: Bool { !redoStack.isEmpty }
 
     public var zoomDisplayLabel: String {
         let activeTransform = viewerMode == .jpegOnly ? jpegTransform : rawTransform
-        if activeTransform.isFitToView { return "Fit" }
-        return "\(Int(round(activeTransform.scale * 100)))%"
+        return activeTransform.displayLabel(forFitScale: activeFitScale)
     }
 
     public func isConfirmedKeepBoth(_ pairID: String) -> Bool {
@@ -294,8 +333,9 @@ public final class CullingViewModel: ObservableObject {
     }
 
     public func count(for flag: CullFlag) -> Int {
-        decisions.values.reduce(into: 0) { count, value in
-            if value == flag { count += 1 }
+        let activeIDs = Set(pairs.map(\.id))
+        return decisions.reduce(into: 0) { count, entry in
+            if activeIDs.contains(entry.key) && entry.value == flag { count += 1 }
         }
     }
 
@@ -794,18 +834,14 @@ public final class CullingViewModel: ObservableObject {
         loadImagesForCurrentPair()
     }
 
-    // MARK: - Folder Management
+    // MARK: - Unified EDITING/ Workspace & Folder Management
 
     public func setEditingRoot(_ url: URL) {
         let canonical = PathMirrorService.canonicalDirectoryURL(url)
         editingRoot = canonical
         bookmarkStore.saveEditingRoot(canonical)
-        refreshCandidateShootFolders()
-
-        if let currentShootFolder,
-           !PathMirrorService.isValidShootFolder(currentShootFolder, editingRoot: canonical) {
-            closeCurrentShootFolder()
-        }
+        selectedFolderPaths = []
+        loadEditingWorkspace(preservingSelection: false)
     }
 
     public func setFinalRoot(_ url: URL) {
@@ -815,6 +851,142 @@ public final class CullingViewModel: ObservableObject {
         if isLibraryMode {
             libraryViewModel.refresh(finalRoot: canonical)
         }
+    }
+
+    public func toggleEditingFolderSidebar() {
+        showEditingFolderSidebar.toggle()
+    }
+
+    public func setEditingMediaFilter(_ filter: EditingMediaFilter) {
+        guard editingMediaFilter != filter else { return }
+        editingMediaFilter = filter
+        recomputeScopedPairs(preserveCurrentSelection: true)
+    }
+
+    public func selectAllEditingFolders() {
+        selectedFolderPaths = []
+        bookmarkStore.saveLastShootFolder(nil)
+        recomputeScopedPairs(preserveCurrentSelection: true)
+    }
+
+    public func selectSingleFolder(relativePath: String) {
+        selectedFolderPaths = [relativePath]
+        if let summary = candidateShootSummaries.first(where: { $0.relativePath == relativePath }) {
+            bookmarkStore.saveLastShootFolder(summary.url)
+        }
+        recomputeScopedPairs(preserveCurrentSelection: true)
+    }
+
+    public func toggleFolderSelection(relativePath: String) {
+        if selectedFolderPaths.contains(relativePath) {
+            selectedFolderPaths.remove(relativePath)
+        } else {
+            selectedFolderPaths.insert(relativePath)
+        }
+        recomputeScopedPairs(preserveCurrentSelection: true)
+    }
+
+    public func setSelectedFolderPaths(_ paths: Set<String>) {
+        selectedFolderPaths = paths
+        recomputeScopedPairs(preserveCurrentSelection: true)
+    }
+
+    /// Automatically scans the entire configured `EDITING/` root (recursively excluding `EDITING/jpegs/`),
+    /// loads per-folder `.cull_state.json` staged/confirmed flags, and populates the unified workspace.
+    public func loadEditingWorkspace(preservingSelection: Bool = true) {
+        guard let editingRoot else {
+            closeCurrentShootFolder()
+            return
+        }
+
+        cancelBuildingPreviews()
+        let previousID = preservingSelection ? selectedPairID : nil
+        let previousIndex = preservingSelection ? (currentAllIndex ?? 0) : 0
+
+        let scanResult = scanner.scanAllShoots(inside: editingRoot)
+        candidateShootSummaries = scanResult.summaries
+        candidateShootFolders = scanResult.summaries.map(\.url)
+        allWorkspacePairs = scanResult.pairs
+
+        // Load each shoot folder's own `.cull_state.json` cleanly (single source of truth)
+        var mergedDecisions: [String: CullFlag] = [:]
+        var mergedConfirmed: Set<String> = []
+        var pairsByFolder: [URL: [PhotoPair]] = [:]
+        for pair in scanResult.pairs {
+            let folderURL = pair.shootFolderURL ?? editingRoot
+            pairsByFolder[folderURL, default: []].append(pair)
+        }
+        for (folderURL, folderPairs) in pairsByFolder {
+            let state = statePersistence.loadState(from: folderURL, validPairs: folderPairs)
+            for (pid, flag) in state.decisions {
+                mergedDecisions[pid] = flag
+            }
+            mergedConfirmed.formUnion(state.confirmedKeepBoth)
+        }
+
+        // Prune selectedFolderPaths to existing folders
+        let existingPaths = Set(scanResult.summaries.map(\.relativePath))
+        selectedFolderPaths = selectedFolderPaths.intersection(existingPaths)
+
+        imagePipeline.clearMemoryCaches()
+        metadataCache.removeAll()
+        decisions = mergedDecisions
+        confirmedKeepBothIDs = mergedConfirmed
+        if !preservingSelection {
+            activeFilter = .all
+            undoStack.removeAll()
+            redoStack.removeAll()
+        }
+
+        recomputeScopedPairs(
+            preserveCurrentSelection: preservingSelection,
+            preferredPairID: previousID,
+            preferredIndex: previousIndex
+        )
+    }
+
+    private func recomputeScopedPairs(
+        preserveCurrentSelection: Bool,
+        preferredPairID: String? = nil,
+        preferredIndex: Int? = nil
+    ) {
+        let prevID = preferredPairID ?? (preserveCurrentSelection ? selectedPairID : nil)
+        let prevIdx = preferredIndex ?? (preserveCurrentSelection ? (currentAllIndex ?? 0) : 0)
+
+        var scoped = allWorkspacePairs
+        if !selectedFolderPaths.isEmpty {
+            scoped = scoped.filter { selectedFolderPaths.contains($0.relativeFolderPath) }
+        }
+        if editingMediaFilter == .jpegsOnly {
+            scoped = scoped.filter(\.hasJPEG)
+        }
+
+        pairs = scoped
+
+        if selectedFolderPaths.count == 1,
+           let only = selectedFolderPaths.first,
+           let summary = candidateShootSummaries.first(where: { $0.relativePath == only }) {
+            currentShootFolder = summary.url
+        } else {
+            currentShootFolder = editingRoot
+        }
+
+        let visible = filteredPairs
+        if let prevID, visible.contains(where: { $0.id == prevID }) {
+            selectedPairID = prevID
+        } else if !visible.isEmpty {
+            selectedPairID = visible[min(max(prevIdx, 0), visible.count - 1)].id
+        } else if !scoped.isEmpty {
+            activeFilter = .all
+            selectedPairID = scoped[min(max(prevIdx, 0), scoped.count - 1)].id
+        } else {
+            selectedPairID = nil
+        }
+
+        resetZoomToFit()
+        loadImagesForCurrentPair()
+        loadMetadataForCurrentPair()
+        startBurstScanForCurrentFolder()
     }
 
     public func refreshCandidateShootFolders() {
@@ -857,7 +1029,7 @@ public final class CullingViewModel: ObservableObject {
                 }
                 return
             }
-            guard PathMirrorService.isInsideEditingRoot(canonical, editingRoot: editingRoot) else {
+            guard let relPath = PathMirrorService.relativePath(from: editingRoot, to: canonical) else {
                 if showErrorOnFailure {
                     alertMessage = PathMirrorError.shootFolderOutsideEditingRoot(
                         shoot: canonical,
@@ -866,18 +1038,25 @@ public final class CullingViewModel: ObservableObject {
                 }
                 return
             }
+
+            isLibraryMode = false
+            selectedFolderPaths = relPath.isEmpty ? [] : [relPath]
+            bookmarkStore.saveLastShootFolder(relPath.isEmpty ? nil : canonical)
+            loadEditingWorkspace(preservingSelection: false)
+            return
         }
 
+        // Standalone fallback when editingRoot is not configured
         do {
             cancelBuildingPreviews()
-            let scanned = try scanner.scan(shootFolder: canonical, editingRoot: editingRoot)
+            let scanned = try scanner.scan(shootFolder: canonical, editingRoot: nil)
             let restoredState = statePersistence.loadState(from: canonical, validPairs: scanned)
 
             imagePipeline.clearMemoryCaches()
             metadataCache.removeAll()
             isLibraryMode = false
             currentShootFolder = canonical
-            bookmarkStore.saveLastShootFolder(canonical)
+            allWorkspacePairs = scanned
             pairs = scanned
             decisions = restoredState.decisions
             confirmedKeepBothIDs = restoredState.confirmedKeepBoth
@@ -889,18 +1068,6 @@ public final class CullingViewModel: ObservableObject {
             loadImagesForCurrentPair()
             loadMetadataForCurrentPair()
             startBurstScanForCurrentFolder()
-            refreshCandidateShootFolders()
-
-            if !restoredState.decisions.isEmpty || !restoredState.confirmedKeepBoth.isEmpty {
-                var parts: [String] = []
-                if !restoredState.decisions.isEmpty {
-                    parts.append("\(restoredState.decisions.count) staged")
-                }
-                if !restoredState.confirmedKeepBoth.isEmpty {
-                    parts.append("\(restoredState.confirmedKeepBoth.count) kept")
-                }
-                showHUD("Restored \(parts.joined(separator: " · "))")
-            }
         } catch {
             if showErrorOnFailure {
                 alertMessage = "Failed to scan folder \"\(canonical.lastPathComponent)\": \(error.localizedDescription)"
@@ -909,41 +1076,12 @@ public final class CullingViewModel: ObservableObject {
     }
 
     public func rescanCurrentFolder() {
-        guard let currentShootFolder else { return }
-        let previousID = selectedPairID
-        let previousIndex = currentAllIndex ?? 0
-        do {
-            cancelBuildingPreviews()
-            let scanned = try scanner.scan(shootFolder: currentShootFolder, editingRoot: editingRoot)
-            let restoredState = statePersistence.loadState(from: currentShootFolder, validPairs: scanned)
-
-            imagePipeline.clearMemoryCaches()
-            metadataCache.removeAll()
-            pairs = scanned
-            decisions = restoredState.decisions
-            confirmedKeepBothIDs = restoredState.confirmedKeepBoth
-            undoStack.removeAll()
-            redoStack.removeAll()
-
-            let visible = filteredPairs
-            if let previousID, visible.contains(where: { $0.id == previousID }) {
-                selectedPairID = previousID
-            } else if !visible.isEmpty {
-                selectedPairID = visible[min(previousIndex, visible.count - 1)].id
-            } else if !scanned.isEmpty {
-                activeFilter = .all
-                selectedPairID = scanned[min(previousIndex, scanned.count - 1)].id
-            } else {
-                selectedPairID = nil
-            }
-            resetZoomToFit()
-            loadImagesForCurrentPair()
-            loadMetadataForCurrentPair()
-            startBurstScanForCurrentFolder()
-            refreshCandidateShootFolders()
-        } catch {
-            alertMessage = "Failed to refresh folder: \(error.localizedDescription)"
+        if editingRoot != nil {
+            loadEditingWorkspace(preservingSelection: true)
+            return
         }
+        guard let currentShootFolder else { return }
+        openShootFolder(currentShootFolder, showErrorOnFailure: true)
     }
 
     private func closeCurrentShootFolder() {
@@ -957,6 +1095,10 @@ public final class CullingViewModel: ObservableObject {
         burstGroupByPairID = [:]
         collapsedBurstIDs = []
         currentShootFolder = nil
+        candidateShootFolders = []
+        candidateShootSummaries = []
+        selectedFolderPaths = []
+        allWorkspacePairs = []
         pairs = []
         decisions = [:]
         confirmedKeepBothIDs = []
@@ -1036,7 +1178,7 @@ public final class CullingViewModel: ObservableObject {
                 )
             )
             redoStack.removeAll()
-            persistDecisions()
+            persistDecisions(forPairID: pair.id)
         }
 
         showHUD("\(pair.baseName) → \(flag.title)")
@@ -1073,7 +1215,7 @@ public final class CullingViewModel: ObservableObject {
             )
         )
         redoStack.removeAll()
-        persistDecisions()
+        persistDecisions(forPairID: pair.id)
         showHUD("\(pair.baseName) → Unreviewed")
         updatePrefetchForActiveList()
     }
@@ -1092,7 +1234,7 @@ public final class CullingViewModel: ObservableObject {
             confirmedKeepBothIDs.remove(record.pairID)
         }
         redoStack.append(record)
-        persistDecisions()
+        persistDecisions(forPairID: record.pairID)
 
         if pairs.contains(where: { $0.id == record.pairID }) {
             if !filteredPairs.contains(where: { $0.id == record.pairID }) {
@@ -1120,7 +1262,7 @@ public final class CullingViewModel: ObservableObject {
             confirmedKeepBothIDs.remove(record.pairID)
         }
         undoStack.append(record)
-        persistDecisions()
+        persistDecisions(forPairID: record.pairID)
 
         if pairs.contains(where: { $0.id == record.pairID }) {
             if !filteredPairs.contains(where: { $0.id == record.pairID }) {
@@ -1155,48 +1297,72 @@ public final class CullingViewModel: ObservableObject {
         }
     }
 
-    private func persistDecisions() {
-        guard let currentShootFolder else { return }
+    /// Persists staged & confirmed flags strictly to the individual shoot folder's own `.cull_state.json`.
+    private func persistDecisions(forPairID pairID: String) {
+        let targetFolder = allWorkspacePairs.first(where: { $0.id == pairID })?.shootFolderURL
+            ?? pairs.first(where: { $0.id == pairID })?.shootFolderURL
+            ?? currentShootFolder
+        guard let targetFolder else { return }
+
+        let canonicalTarget = PathMirrorService.canonicalDirectoryURL(targetFolder)
+        let folderPairIDs = Set(
+            allWorkspacePairs
+                .filter { pair in
+                    guard let url = pair.shootFolderURL else { return false }
+                    return PathMirrorService.canonicalDirectoryURL(url) == canonicalTarget
+                }
+                .map(\.id)
+        )
+        let folderDecisions = decisions.filter { folderPairIDs.contains($0.key) }
+        let folderConfirmed = confirmedKeepBothIDs.filter { folderPairIDs.contains($0) }
+
         do {
             try statePersistence.save(
-                decisions: decisions,
-                confirmedKeepBoth: confirmedKeepBothIDs,
-                in: currentShootFolder
+                decisions: folderDecisions,
+                confirmedKeepBoth: folderConfirmed,
+                in: canonicalTarget
             )
         } catch {
             alertMessage = "Could not save .cull_state.json: \(error.localizedDescription)"
         }
     }
 
-    // MARK: - Review & Safe Batch Execution
+    // MARK: - Review & Safe Multi-Folder Batch Execution
 
     public func openReviewAndExecute() {
-        guard let currentShootFolder else { return }
-        let plan = executionEngine.buildPlan(
-            shootFolder: currentShootFolder,
+        guard editingRoot != nil || currentShootFolder != nil else { return }
+        let activePairs = pairs
+        let activeIDs = Set(activePairs.map(\.id))
+        let activeDecisions = decisions.filter { activeIDs.contains($0.key) }
+
+        let multiPlan = executionEngine.buildMultiFolderPlan(
             editingRoot: editingRoot,
             finalRoot: finalRoot,
-            pairs: pairs,
-            decisions: decisions,
+            pairs: activePairs,
+            decisions: activeDecisions,
             miscMaxFileSizeMB: miscMaxFileSizeMB
         )
-        activeExecutionPlan = plan
+        activeMultiExecutionPlan = multiPlan
+        activeExecutionPlan = multiPlan.folderPlans.first
         executionProgress = nil
         executionResult = nil
+        multiExecutionResult = nil
         isExecutingBatch = false
         showReviewSheet = true
     }
 
     public func runBatchExecution(conflictStrategy: ConflictResolutionStrategy) {
-        guard let plan = activeExecutionPlan, !isExecutingBatch else { return }
+        guard let multiPlan = activeMultiExecutionPlan, !multiPlan.isEmpty, !isExecutingBatch else { return }
         isExecutingBatch = true
         executionProgress = ExecutionProgress(
             completed: 0,
-            total: plan.operations.count,
+            total: max(1, multiPlan.operations.count),
             currentFileName: "Starting…"
         )
         executionResult = nil
+        multiExecutionResult = nil
 
+        let workspacePairsSnapshot = allWorkspacePairs
         let currentDecisions = decisions
         let currentConfirmedKeepBoth = confirmedKeepBothIDs
         let engine = executionEngine
@@ -1208,8 +1374,9 @@ public final class CullingViewModel: ObservableObject {
 
         Task { [weak self] in
             guard let self else { return }
-            let result = await engine.execute(
-                plan: plan,
+            let result = await engine.executeMultiFolder(
+                plan: multiPlan,
+                allPairs: workspacePairsSnapshot,
                 decisions: currentDecisions,
                 existingConfirmedKeepBoth: currentConfirmedKeepBoth,
                 conflictStrategy: conflictStrategy,
@@ -1225,18 +1392,29 @@ public final class CullingViewModel: ObservableObject {
             }
 
             self.isExecutingBatch = false
-            self.executionResult = result
+            self.multiExecutionResult = result
+            self.executionResult = result.folderOutcomes.first?.result
 
-            if result.deletedEmptyShootFolder {
-                self.closeCurrentShootFolder()
-                self.bookmarkStore.saveLastShootFolder(nil)
-                self.refreshCandidateShootFolders()
-            } else if let renamedURL = result.renamedShootFolderURL {
-                let canonicalRenamed = PathMirrorService.canonicalDirectoryURL(renamedURL)
-                self.currentShootFolder = canonicalRenamed
-                self.bookmarkStore.saveLastShootFolder(canonicalRenamed)
-                self.refreshCandidateShootFolders()
-                self.rescanCurrentFolder()
+            // Remap any selected folder paths that were renamed with a pass counter suffix (`1P` -> `2P`)
+            // and drop any folders deleted because they became empty.
+            if let root = self.editingRoot, !self.selectedFolderPaths.isEmpty {
+                var updatedPaths: Set<String> = []
+                for path in self.selectedFolderPaths {
+                    let oldURL = PathMirrorService.canonicalDirectoryURL(root.appendingPathComponent(path, isDirectory: true))
+                    if result.deletedFolders.contains(oldURL) {
+                        continue
+                    } else if let renamedURL = result.renamedFolders[oldURL],
+                              let newRel = PathMirrorService.relativePath(from: root, to: renamedURL) {
+                        updatedPaths.insert(newRel)
+                    } else {
+                        updatedPaths.insert(path)
+                    }
+                }
+                self.selectedFolderPaths = updatedPaths
+            }
+
+            if self.editingRoot != nil {
+                self.loadEditingWorkspace(preservingSelection: true)
             } else {
                 self.rescanCurrentFolder()
             }
@@ -1657,30 +1835,14 @@ public final class CullingViewModel: ObservableObject {
 
     public func zoomIn() {
         let reference = viewerMode == .jpegOnly ? jpegTransform : rawTransform
-        let currentScale = reference.effectiveScale(forFitScale: activeFitScale)
-        let nextScale = min(currentScale * 1.25, ViewportTransform.maxScale)
-        let target = ViewportTransform(
-            isFitToView: false,
-            scale: nextScale,
-            focalPoint: reference.focalPoint
-        )
+        let target = reference.zoomedIn(fitScale: activeFitScale)
         applyTransformToActivePanes(target)
     }
 
     public func zoomOut() {
         let reference = viewerMode == .jpegOnly ? jpegTransform : rawTransform
-        guard !reference.isFitToView else { return }
-        let nextScale = reference.scale / 1.25
-        if nextScale <= activeFitScale * 1.02 {
-            applyTransformToActivePanes(.fit)
-        } else {
-            let target = ViewportTransform(
-                isFitToView: false,
-                scale: nextScale,
-                focalPoint: reference.focalPoint
-            )
-            applyTransformToActivePanes(target)
-        }
+        let target = reference.zoomedOut(fitScale: activeFitScale)
+        applyTransformToActivePanes(target)
     }
 
     private func applyTransformToActivePanes(_ transform: ViewportTransform) {
@@ -1833,7 +1995,15 @@ public final class CullingViewModel: ObservableObject {
                     return true
                 }
                 if ch == "z" && libraryViewModel.lightboxItemID != nil {
-                    libraryViewModel.lightboxTransform = libraryViewModel.lightboxTransform.isFitToView ? .oneToOne : .fit
+                    libraryViewModel.toggleLightboxFitAndOneToOne()
+                    return true
+                }
+                if (ch == "+" || ch == "=") && libraryViewModel.lightboxItemID != nil {
+                    libraryViewModel.zoomInLightbox()
+                    return true
+                }
+                if (ch == "-" || ch == "_") && libraryViewModel.lightboxItemID != nil {
+                    libraryViewModel.zoomOutLightbox()
                     return true
                 }
                 if ch == "?" {

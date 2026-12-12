@@ -84,23 +84,29 @@ public struct CullStatePersistence: Sendable {
             return LoadedCullState(decisions: [:], confirmedKeepBoth: [])
         }
 
-        let pairMap = Dictionary(uniqueKeysWithValues: validPairs.map { ($0.id, $0) })
+        let pairByID = Dictionary(uniqueKeysWithValues: validPairs.map { ($0.id, $0) })
+        let pairByLocalKey = Dictionary(uniqueKeysWithValues: validPairs.map { ($0.localPairKey, $0) })
+
         var sanitizedDecisions: [String: CullFlag] = [:]
-        for (pairID, flag) in document.decisions {
-            guard let pair = pairMap[pairID], flag.isValid(for: pair) else {
+        for (storedKey, flag) in document.decisions {
+            let localKey = PhotoPair.extractLocalKey(from: storedKey).lowercased()
+            guard let pair = pairByID[storedKey] ?? pairByLocalKey[localKey],
+                  flag.isValid(for: pair) else {
                 continue
             }
-            sanitizedDecisions[pairID] = flag
+            sanitizedDecisions[pair.id] = flag
         }
 
         var sanitizedConfirmed: Set<String> = []
-        for pairID in document.confirmedKeepBoth {
-            guard let pair = pairMap[pairID], CullFlag.keepBoth.isValid(for: pair) else {
+        for storedKey in document.confirmedKeepBoth {
+            let localKey = PhotoPair.extractLocalKey(from: storedKey).lowercased()
+            guard let pair = pairByID[storedKey] ?? pairByLocalKey[localKey],
+                  CullFlag.keepBoth.isValid(for: pair) else {
                 continue
             }
             // If the user explicitly re-staged a new pending decision for this pair, staged wins.
-            if sanitizedDecisions[pairID] == nil {
-                sanitizedConfirmed.insert(pairID)
+            if sanitizedDecisions[pair.id] == nil {
+                sanitizedConfirmed.insert(pair.id)
             }
         }
 
@@ -125,9 +131,17 @@ public struct CullStatePersistence: Sendable {
             return
         }
 
+        // Always normalize stored keys to folder-local lowercase baseName keys so single-folder and
+        // multi-folder unified workspace views read/write the exact same `.cull_state.json` schema.
+        var normalizedDecisions: [String: CullFlag] = [:]
+        for (key, flag) in decisions {
+            normalizedDecisions[PhotoPair.extractLocalKey(from: key).lowercased()] = flag
+        }
+        let normalizedConfirmed = Set(confirmedKeepBoth.map { PhotoPair.extractLocalKey(from: $0).lowercased() })
+
         let document = CullStateDocument(
-            decisions: decisions,
-            confirmedKeepBoth: confirmedKeepBoth
+            decisions: normalizedDecisions,
+            confirmedKeepBoth: normalizedConfirmed
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

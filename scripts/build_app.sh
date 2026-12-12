@@ -9,8 +9,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="FujiCull"
 BUNDLE_ID="com.fujicull.app"
-VERSION="3.1"
-BUILD_NUM="4"
+VERSION="3.2"
+BUILD_NUM="5"
 INSTALL=false
 
 for arg in "$@"; do

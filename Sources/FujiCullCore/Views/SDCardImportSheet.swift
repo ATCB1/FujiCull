@@ -344,7 +344,7 @@ public struct SDCardImportSheet: View {
                         .foregroundStyle(CullTheme.primaryText)
                     Button("Show All Scanned Photos") {
                         importVM.dateFilterMode = .dateRoller
-                        importVM.selectedBucketID = nil
+                        importVM.setRollerDateID(nil, immediate: true)
                     }
                     .controlSize(.small)
                 }
@@ -549,9 +549,13 @@ public struct SDCardImportSheet: View {
             if importVM.dateFilterMode == .dateRoller {
                 VerticalDateRollerView(
                     slots: rollerSlots,
-                    selectedBucketID: $importVM.selectedBucketID,
+                    rollerDateID: importVM.rollerDateID,
+                    isSettling: importVM.rollerDateID != importVM.committedDateID,
                     photoCountByDayKey: importVM.photoCountByDayKey,
                     appearanceMode: appearanceMode,
+                    onRollerDateChanged: { newID, immediate in
+                        importVM.setRollerDateID(newID, immediate: immediate)
+                    },
                     onJumpToDayKey: { dayKey in
                         importVM.jumpRollerToDayKey(dayKey)
                     }

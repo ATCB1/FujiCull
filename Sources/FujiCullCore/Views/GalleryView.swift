@@ -67,34 +67,38 @@ public struct GalleryView: View {
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
+                        let folderSections = groupByShootFolder(displayItems)
+                        let showFolderHeaders = folderSections.count > 1 || viewModel.selectedFolderPaths.isEmpty
+
                         ScrollViewReader { proxy in
                             ScrollView {
-                                LazyVGrid(columns: columns, spacing: 14) {
-                                    ForEach(displayItems) { item in
-                                        GalleryTileView(
-                                            item: item,
-                                            flag: viewModel.flag(for: item.pair),
-                                            isConfirmedKeepBoth: viewModel.isConfirmedKeepBoth(item.pair.id),
-                                            isSelected: viewModel.selectedPairID == item.pair.id,
-                                            thumbnailHeight: CGFloat(thumbnailWidth) * 0.70,
-                                            imagePipeline: viewModel.imagePipeline,
-                                            onSelect: {
-                                                viewModel.selectPair(id: item.pair.id)
-                                            },
-                                            onOpenInViewer: {
-                                                viewModel.openPairInDetailedViewer(id: item.pair.id)
-                                            },
-                                            onToggleBurstCollapse: {
-                                                if let burst = item.burstGroup {
-                                                    viewModel.toggleBurstCollapsed(burst.id)
+                                if showFolderHeaders {
+                                    LazyVStack(alignment: .leading, spacing: 20) {
+                                        ForEach(folderSections) { section in
+                                            VStack(alignment: .leading, spacing: 10) {
+                                                shootFolderHeader(section: section)
+
+                                                LazyVGrid(columns: columns, spacing: 14) {
+                                                    ForEach(section.items) { item in
+                                                        galleryTile(for: item)
+                                                            .id(item.id)
+                                                    }
                                                 }
                                             }
-                                        )
-                                        .id(item.id)
+                                        }
                                     }
+                                    .padding(.horizontal, horizontalPadding)
+                                    .padding(.vertical, 14)
+                                } else {
+                                    LazyVGrid(columns: columns, spacing: 14) {
+                                        ForEach(displayItems) { item in
+                                            galleryTile(for: item)
+                                                .id(item.id)
+                                        }
+                                    }
+                                    .padding(.horizontal, horizontalPadding)
+                                    .padding(.vertical, 14)
                                 }
-                                .padding(.horizontal, horizontalPadding)
-                                .padding(.vertical, 14)
                             }
                             .onChange(of: viewModel.selectedPairID) { _, newID in
                                 guard let newID else { return }
@@ -114,6 +118,128 @@ public struct GalleryView: View {
             }
             .background(viewModel.canvasBackgroundColor)
         }
+    }
+
+    private struct GalleryFolderSection: Identifiable {
+        let id: String
+        let relativePath: String
+        let items: [GalleryDisplayItem]
+    }
+
+    private func groupByShootFolder(_ items: [GalleryDisplayItem]) -> [GalleryFolderSection] {
+        var sections: [GalleryFolderSection] = []
+        var currentKey: String?
+        var currentItems: [GalleryDisplayItem] = []
+
+        func flush() {
+            guard let key = currentKey, !currentItems.isEmpty else { return }
+            sections.append(GalleryFolderSection(id: key, relativePath: key, items: currentItems))
+        }
+
+        for item in items {
+            let folderKey = item.pair.relativeFolderPath.isEmpty
+                ? (viewModel.editingRoot?.lastPathComponent ?? "Editing Root")
+                : item.pair.relativeFolderPath
+            if folderKey == currentKey {
+                currentItems.append(item)
+            } else {
+                flush()
+                currentKey = folderKey
+                currentItems = [item]
+            }
+        }
+        flush()
+        return sections
+    }
+
+    private func shootFolderHeader(section: GalleryFolderSection) -> some View {
+        let summary = viewModel.candidateShootSummaries.first(where: { $0.relativePath == section.relativePath })
+        let zeroJPEGs = summary?.hasZeroJPEGs ?? false
+        let pastelSage = Color(red: 138.0 / 255.0, green: 204.0 / 255.0, blue: 158.0 / 255.0)
+
+        return HStack(spacing: 8) {
+            Image(systemName: zeroJPEGs ? "checkmark.circle.fill" : "folder.fill")
+                .font(.system(size: 11.5))
+                .foregroundStyle(zeroJPEGs ? pastelSage : CullTheme.secondaryText)
+
+            Text(section.relativePath)
+                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                .foregroundStyle(CullTheme.primaryText)
+
+            Text("\(section.items.count) shot\(section.items.count == 1 ? "" : "s")")
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(CullTheme.secondaryText)
+
+            if let summary {
+                Text("\(summary.rawCount) RAW · \(summary.jpegCount) JPG")
+                    .font(.system(size: 10, weight: zeroJPEGs ? .semibold : .regular, design: .monospaced))
+                    .foregroundStyle(zeroJPEGs ? pastelSage : CullTheme.mutedText)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(zeroJPEGs ? pastelSage.opacity(0.16) : CullTheme.surfaceBackground)
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .stroke(zeroJPEGs ? pastelSage.opacity(0.4) : CullTheme.hairlineBorder, lineWidth: 0.75)
+                            )
+                    )
+            }
+
+            Spacer()
+
+            if viewModel.selectedFolderPaths != [section.relativePath],
+               viewModel.candidateShootSummaries.contains(where: { $0.relativePath == section.relativePath }) {
+                Button("Focus Folder") {
+                    viewModel.selectSingleFolder(relativePath: section.relativePath)
+                }
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(CullTheme.secondaryText)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(CullTheme.surfaceBackground)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                        )
+                )
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(zeroJPEGs ? pastelSage.opacity(0.09) : CullTheme.surfaceBackground.opacity(0.75))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(zeroJPEGs ? pastelSage.opacity(0.28) : CullTheme.hairlineBorder, lineWidth: 0.75)
+                )
+        )
+    }
+
+    private func galleryTile(for item: GalleryDisplayItem) -> some View {
+        GalleryTileView(
+            item: item,
+            flag: viewModel.flag(for: item.pair),
+            isConfirmedKeepBoth: viewModel.isConfirmedKeepBoth(item.pair.id),
+            isSelected: viewModel.selectedPairID == item.pair.id,
+            thumbnailHeight: CGFloat(thumbnailWidth) * 0.70,
+            imagePipeline: viewModel.imagePipeline,
+            onSelect: {
+                viewModel.selectPair(id: item.pair.id)
+            },
+            onOpenInViewer: {
+                viewModel.openPairInDetailedViewer(id: item.pair.id)
+            },
+            onToggleBurstCollapse: {
+                if let burst = item.burstGroup {
+                    viewModel.toggleBurstCollapsed(burst.id)
+                }
+            }
+        )
     }
 
     private var galleryControlBar: some View {

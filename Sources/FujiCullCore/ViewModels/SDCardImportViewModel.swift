@@ -19,15 +19,25 @@ public final class SDCardImportViewModel: ObservableObject {
     @Published public var scannedRawFileCount: Int = 0
     @Published public var allScannedItems: [ImportPhotoItem] = []
 
-    // MARK: - Step 1: Selection, Thumbnail Size & Two-Mode Date Selector (Date Roller + Date Range)
+    // MARK: - Step 1: Selection, Thumbnail Size & Decoupled Date Roller / Date Range
     @Published public var selectedItemIDs: Set<String> = []
     @Published public var dateFilterMode: ImportDateFilterMode = .dateRoller
     @Published public var scrollSpanDays: Int
-    @Published public var selectedBucketID: String? = nil // nil = All Dates
+    /// Live immediate Date Roller highlight (`nil` = All Dates, or `ImportDateBucket.id`).
+    /// Updates instantaneously during scrolling or chevron stepping so wheel animation stays responsive.
+    @Published public var rollerDateID: String? = nil
+    /// Debounced settled Date ID that actually drives `filteredStep1Items` and thumbnail decoding.
+    @Published public private(set) var committedDateID: String? = nil
     @Published public var customRangeStart: Date = Date()
     @Published public var customRangeEnd: Date = Date()
     @Published public var lastClickedItemID: String?
     @Published public var thumbnailWidth: Double
+
+    /// Convenience alias for `rollerDateID` (immediate UI selection).
+    public var selectedBucketID: String? {
+        get { rollerDateID }
+        set { setRollerDateID(newValue, immediate: false) }
+    }
 
     // MARK: - Step 2: Grouping & Chronological Auto-Renaming
     @Published public var step: ImportSheetStep = .selectPhotos
@@ -52,6 +62,8 @@ public final class SDCardImportViewModel: ObservableObject {
     private let onThumbnailWidthChanged: (Double) -> Void
 
     private var scanTask: Task<Void, Never>?
+    private var rollerDebounceTask: Task<Void, Never>?
+    public let rollerDebounceNanoseconds: UInt64 = 200_000_000 // 200ms settle debounce
 
     public init(
         editingRoot: URL?,
@@ -106,13 +118,16 @@ public final class SDCardImportViewModel: ObservableObject {
 
     public func startScan(url: URL, displayName: String) {
         scanTask?.cancel()
+        rollerDebounceTask?.cancel()
+        imagePipeline.cancelAllThumbnailLoads()
         selectedSourceURL = url
         selectedSourceName = displayName
         isScanning = true
         scannedRawFileCount = 0
         allScannedItems = []
         selectedItemIDs = []
-        selectedBucketID = nil
+        rollerDateID = nil
+        committedDateID = nil
         step = .selectPhotos
         importResult = nil
         copyProgress = nil
@@ -176,54 +191,82 @@ public final class SDCardImportViewModel: ObservableObject {
         let clamped = min(max(days, 1), 30)
         scrollSpanDays = clamped
         onScrollSpanChanged(clamped)
-        if let selectedBucketID, !scrollBuckets.contains(where: { $0.id == selectedBucketID }) {
-            self.selectedBucketID = nil
+        if let rollerDateID, !scrollBuckets.contains(where: { $0.id == rollerDateID }) {
+            setRollerDateID(nil, immediate: true)
         }
     }
 
-    /// Steps vertically through `"All Dates"` → bucket 0 → bucket 1 → …
+    /// Updates the live Date Roller selection immediately, debouncing `committedDateID` by ~200ms
+    /// (or committing immediately when picking from the expanded calendar popover).
+    public func setRollerDateID(_ id: String?, immediate: Bool = false) {
+        rollerDateID = id
+        rollerDebounceTask?.cancel()
+        rollerDebounceTask = nil
+
+        if immediate {
+            commitDateSelection(id)
+            return
+        }
+
+        let debounceNs = rollerDebounceNanoseconds
+        rollerDebounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: debounceNs)
+            guard !Task.isCancelled, let self else { return }
+            self.commitDateSelection(id)
+        }
+    }
+
+    private func commitDateSelection(_ id: String?) {
+        guard committedDateID != id else { return }
+        // Immediately cancel all in-flight thumbnail decodes from the previous date before loading the new date
+        imagePipeline.cancelAllThumbnailLoads()
+        committedDateID = id
+    }
+
+    /// Steps vertically through `"All Dates"` → bucket 0 → bucket 1 → … (debounced grid commit).
     public func stepScrollBucket(delta: Int) {
         let buckets = scrollBuckets
         guard !buckets.isEmpty else { return }
-        if let currentID = selectedBucketID,
+        if let currentID = rollerDateID,
            let idx = buckets.firstIndex(where: { $0.id == currentID }) {
             let nextIdx = idx + delta
             if nextIdx < 0 {
-                selectedBucketID = nil
+                setRollerDateID(nil, immediate: false)
             } else if nextIdx < buckets.count {
-                selectedBucketID = buckets[nextIdx].id
+                setRollerDateID(buckets[nextIdx].id, immediate: false)
             }
         } else {
             if delta > 0 {
-                selectedBucketID = buckets.first?.id
+                setRollerDateID(buckets.first?.id, immediate: false)
             } else if delta < 0 {
-                selectedBucketID = buckets.last?.id
+                setRollerDateID(buckets.last?.id, immediate: false)
             }
         }
     }
 
-    /// Jumps the Date Roller directly to the bucket containing `dayKey` (or nearest bucket if none matches directly).
+    /// Jumps the Date Roller directly to the bucket containing `dayKey` and commits immediately (from Calendar Popover).
     public func jumpRollerToDayKey(_ dayKey: String) {
         let buckets = scrollBuckets
         if let exact = buckets.first(where: { $0.contains(dayKey: dayKey) }) {
-            selectedBucketID = exact.id
             dateFilterMode = .dateRoller
+            setRollerDateID(exact.id, immediate: true)
             return
         }
-        // Fallback: jump to nearest bucket by startDayKey
         if let after = buckets.first(where: { $0.startDayKey >= dayKey }) {
-            selectedBucketID = after.id
+            dateFilterMode = .dateRoller
+            setRollerDateID(after.id, immediate: true)
         } else if let last = buckets.last {
-            selectedBucketID = last.id
+            dateFilterMode = .dateRoller
+            setRollerDateID(last.id, immediate: true)
         }
-        dateFilterMode = .dateRoller
     }
 
+    /// Grid items driven strictly by the settled `committedDateID` (never reloading on transient scroll states).
     public var filteredStep1Items: [ImportPhotoItem] {
         switch dateFilterMode {
         case .dateRoller:
-            guard let selectedBucketID,
-                  let bucket = scrollBuckets.first(where: { $0.id == selectedBucketID }) else {
+            guard let committedDateID,
+                  let bucket = scrollBuckets.first(where: { $0.id == committedDateID }) else {
                 return allScannedItems
             }
             return allScannedItems.filter { item in
@@ -317,8 +360,8 @@ public final class SDCardImportViewModel: ObservableObject {
         let clamped = min(max(hour, 0), 12)
         dayCutoffHour = clamped
         onDayCutoffChanged(clamped)
-        if let selectedBucketID, !scrollBuckets.contains(where: { $0.id == selectedBucketID }) {
-            self.selectedBucketID = nil
+        if let rollerDateID, !scrollBuckets.contains(where: { $0.id == rollerDateID }) {
+            setRollerDateID(nil, immediate: true)
         }
         rebuildDefaultGroupsFromSelection()
     }

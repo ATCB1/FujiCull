@@ -54,61 +54,70 @@ public struct MainContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     HStack(spacing: 0) {
-                        ZStack {
-                            viewModel.canvasBackgroundColor
+                        // Collapsible Shoot Folder Sidebar (Unified EDITING/ Root Workspace)
+                        if !hideChrome && viewModel.showEditingFolderSidebar && viewModel.editingRoot != nil {
+                            EditingFolderSidebarView(viewModel: viewModel)
+                        }
 
-                            if viewModel.currentShootFolder != nil && !viewModel.pairs.isEmpty && viewModel.isGalleryMode {
-                                GalleryView(viewModel: viewModel)
-                            } else if let pair = viewModel.currentPair {
-                                ViewerCanvasView(
-                                    pair: pair,
-                                    viewerMode: viewModel.viewerMode,
-                                    splitOrientation: viewModel.splitOrientation,
-                                    splitRatio: $viewModel.splitRatio,
-                                    wipeFraction: $viewModel.wipeFraction,
-                                    rawDecoded: viewModel.currentRAWDecoded,
-                                    jpegDecoded: viewModel.currentJPEGDecoded,
-                                    isLoadingRAW: viewModel.isLoadingRAW,
-                                    isLoadingJPEG: viewModel.isLoadingJPEG,
-                                    isUpgradingRAWFullRes: viewModel.isUpgradingRAWFullRes,
-                                    isUpgradingJPEGFullRes: viewModel.isUpgradingJPEGFullRes,
-                                    rawError: viewModel.rawLoadError,
-                                    jpegError: viewModel.jpegLoadError,
-                                    lensCorrectionEnabled: viewModel.lensCorrectionEnabled,
-                                    canvasBackgroundColor: viewModel.canvasBackgroundColor,
-                                    nsCanvasBackgroundColor: viewModel.nsCanvasBackgroundColor,
-                                    rawTransform: viewModel.rawTransform,
-                                    jpegTransform: viewModel.jpegTransform,
-                                    isMirrorEnabled: viewModel.isMirrorZoomPanEnabled,
-                                    onRAWTransformChange: { viewModel.updateRAWTransform($0) },
-                                    onJPEGTransformChange: { viewModel.updateJPEGTransform($0) },
-                                    onFitScaleMeasured: { viewModel.activeFitScale = $0 }
-                                )
-                            } else {
-                                emptyStateView
+                        VStack(spacing: 0) {
+                            HStack(spacing: 0) {
+                                ZStack {
+                                    viewModel.canvasBackgroundColor
+
+                                    if !viewModel.pairs.isEmpty && viewModel.isGalleryMode {
+                                        GalleryView(viewModel: viewModel)
+                                    } else if let pair = viewModel.currentPair {
+                                        ViewerCanvasView(
+                                            pair: pair,
+                                            viewerMode: viewModel.viewerMode,
+                                            splitOrientation: viewModel.splitOrientation,
+                                            splitRatio: $viewModel.splitRatio,
+                                            wipeFraction: $viewModel.wipeFraction,
+                                            rawDecoded: viewModel.currentRAWDecoded,
+                                            jpegDecoded: viewModel.currentJPEGDecoded,
+                                            isLoadingRAW: viewModel.isLoadingRAW,
+                                            isLoadingJPEG: viewModel.isLoadingJPEG,
+                                            isUpgradingRAWFullRes: viewModel.isUpgradingRAWFullRes,
+                                            isUpgradingJPEGFullRes: viewModel.isUpgradingJPEGFullRes,
+                                            rawError: viewModel.rawLoadError,
+                                            jpegError: viewModel.jpegLoadError,
+                                            lensCorrectionEnabled: viewModel.lensCorrectionEnabled,
+                                            canvasBackgroundColor: viewModel.canvasBackgroundColor,
+                                            nsCanvasBackgroundColor: viewModel.nsCanvasBackgroundColor,
+                                            rawTransform: viewModel.rawTransform,
+                                            jpegTransform: viewModel.jpegTransform,
+                                            isMirrorEnabled: viewModel.isMirrorZoomPanEnabled,
+                                            onRAWTransformChange: { viewModel.updateRAWTransform($0) },
+                                            onJPEGTransformChange: { viewModel.updateJPEGTransform($0) },
+                                            onFitScaleMeasured: { viewModel.activeFitScale = $0 }
+                                        )
+                                    } else {
+                                        emptyStateView
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                                // Toggleable EXIF & Fujifilm Recipe Metadata Inspector (hidden in Maximize / Full-Screen)
+                                if !hideChrome, viewModel.showMetadataInspector, let pair = viewModel.currentPair {
+                                    MetadataInspectorView(
+                                        pair: pair,
+                                        metadata: viewModel.currentMetadata,
+                                        isLoading: viewModel.isLoadingMetadata,
+                                        rawLensProfileSupported: viewModel.rawLensCorrectionSupported,
+                                        visibleFields: viewModel.visibleMetadataFields,
+                                        appearanceMode: viewModel.appearanceMode,
+                                        onToggleField: { viewModel.toggleMetadataField($0) },
+                                        onApplyFieldPreset: { viewModel.applyMetadataFieldPreset($0) },
+                                        onClose: { viewModel.toggleMetadataInspector() }
+                                    )
+                                }
+                            }
+
+                            // Collapsible Bottom Filmstrip (hidden while Gallery View or Full-Screen chrome-hide is active)
+                            if !hideChrome && !viewModel.isGalleryMode && !viewModel.pairs.isEmpty {
+                                FilmstripView(viewModel: viewModel)
                             }
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                        // Toggleable EXIF & Fujifilm Recipe Metadata Inspector (hidden in Maximize / Full-Screen)
-                        if !hideChrome, viewModel.showMetadataInspector, let pair = viewModel.currentPair {
-                            MetadataInspectorView(
-                                pair: pair,
-                                metadata: viewModel.currentMetadata,
-                                isLoading: viewModel.isLoadingMetadata,
-                                rawLensProfileSupported: viewModel.rawLensCorrectionSupported,
-                                visibleFields: viewModel.visibleMetadataFields,
-                                appearanceMode: viewModel.appearanceMode,
-                                onToggleField: { viewModel.toggleMetadataField($0) },
-                                onApplyFieldPreset: { viewModel.applyMetadataFieldPreset($0) },
-                                onClose: { viewModel.toggleMetadataInspector() }
-                            )
-                        }
-                    }
-
-                    // Collapsible Bottom Filmstrip (hidden while Gallery View or Full-Screen chrome-hide is active)
-                    if !hideChrome && viewModel.currentShootFolder != nil && !viewModel.isGalleryMode {
-                        FilmstripView(viewModel: viewModel)
                     }
                 }
             }
@@ -301,32 +310,21 @@ public struct MainContentView: View {
                     }
                     .controlSize(.large)
                 }
-            } else if viewModel.currentShootFolder == nil {
-                Text("Select a Shoot Folder to Cull")
+            } else if viewModel.editingMediaFilter == .jpegsOnly && !viewModel.allWorkspacePairs.isEmpty {
+                Text("No JPEGs in Current Selection")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(CullTheme.primaryText)
-                Text("Editing Root: \(viewModel.editingRoot?.path ?? "")")
-                    .font(.system(size: 11, design: .monospaced))
+                Text("None of the shots in \"\(viewModel.activeScopeLabel)\" have a companion JPEG in EDITING/jpegs/.")
+                    .font(.system(size: 12))
                     .foregroundStyle(CullTheme.secondaryText)
                 HStack(spacing: 10) {
-                    Button("Open Shoot Folder…") {
-                        viewModel.promptAndOpenShootFolder()
+                    Button("Show All (RAW + JPEG)") {
+                        viewModel.setEditingMediaFilter(.all)
                     }
                     .controlSize(.large)
-
-                    Button("Import from SD Card…") {
-                        viewModel.requestOpenImportWindow()
-                    }
-                    .controlSize(.large)
-
-                    Button("Browse Roots & Folders…") {
-                        viewModel.showFolderSetupSheet = true
-                    }
-                    .controlSize(.large)
-
-                    if viewModel.finalRoot != nil {
-                        Button("Browse Final Library") {
-                            viewModel.setLibraryMode(true)
+                    if !viewModel.selectedFolderPaths.isEmpty {
+                        Button("View All Editing Folders") {
+                            viewModel.selectAllEditingFolders()
                         }
                         .controlSize(.large)
                     }
@@ -335,7 +333,7 @@ public struct MainContentView: View {
                 Text("No Shots in \"\(viewModel.activeFilter.title)\"")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(CullTheme.primaryText)
-                Text("Switch the filmstrip filter back to All to view all \(viewModel.pairs.count) shots in this folder.")
+                Text("Switch the filmstrip filter back to All to view all \(viewModel.pairs.count) shots in this view.")
                     .font(.system(size: 12))
                     .foregroundStyle(CullTheme.secondaryText)
                 Button("Show All Shots") {
@@ -346,13 +344,27 @@ public struct MainContentView: View {
                 Text("No Supported RAW or JPEG Photos Found")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(CullTheme.primaryText)
-                Text("Folder: \(viewModel.currentShootFolder?.path ?? "")")
+                Text("Editing Root: \(viewModel.editingRoot?.path ?? "")")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(CullTheme.secondaryText)
-                Button("Choose Another Shoot Folder…") {
-                    viewModel.showFolderSetupSheet = true
+                HStack(spacing: 10) {
+                    Button("Import from SD Card…") {
+                        viewModel.requestOpenImportWindow()
+                    }
+                    .controlSize(.large)
+                    if !viewModel.selectedFolderPaths.isEmpty {
+                        Button("Show All Editing Folders") {
+                            viewModel.selectAllEditingFolders()
+                        }
+                        .controlSize(.large)
+                    }
+                    if viewModel.finalRoot != nil {
+                        Button("Browse Final Library") {
+                            viewModel.setLibraryMode(true)
+                        }
+                        .controlSize(.large)
+                    }
                 }
-                .controlSize(.large)
             }
         }
         .padding(32)

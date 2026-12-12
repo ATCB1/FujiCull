@@ -87,7 +87,15 @@ public struct ImportWindowConfigurator: NSViewRepresentable {
     }
 }
 
-// MARK: - Vertical Scrolling Date Roller (`▶ [ Date ] ◀` Framing + Spring Pop-Out + Click-to-Expand Calendar)
+// MARK: - Vertical Scrolling Date Roller (`▶ [ Date ] ◀` Mathematically Centered Geometry + Spring Pop-Out + Click-to-Expand Calendar)
+
+private struct RollerRowCenterPreferenceKey: PreferenceKey {
+    nonisolated(unsafe) static var defaultValue: [String: CGFloat] = [:]
+
+    static func reduce(value: inout [String: CGFloat], nextValue: () -> [String: CGFloat]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
 
 public struct VerticalDateRollerView: View {
     public struct RollerSlot: Identifiable, Hashable {
@@ -100,34 +108,46 @@ public struct VerticalDateRollerView: View {
     }
 
     public let slots: [RollerSlot]
-    @Binding public var selectedBucketID: String?
+    /// Live immediate centered slot ID (`nil` = All Dates, or `ImportDateBucket.id`).
+    public let rollerDateID: String?
+    public let isSettling: Bool
     public let photoCountByDayKey: [String: Int]
     public let appearanceMode: AppAppearanceMode
+    public let onRollerDateChanged: (String?, Bool) -> Void
     public let onJumpToDayKey: (String) -> Void
 
-    @ViewState private var scrolledSlotID: String? = "ALL_DATES"
     @ViewState private var showCalendarPopover: Bool = false
+    @ViewState private var isProgrammaticScroll: Bool = false
+    @ViewState private var lastManualRollerID: String? = nil
+    @ViewState private var programmaticResetTask: Task<Void, Never>?
+    @ViewState private var manualSnapTask: Task<Void, Never>?
 
-    private let rollerHeight: CGFloat = 114
-    private let slotHeight: CGFloat = 36
-    private var verticalInset: CGFloat { (rollerHeight - slotHeight) / 2.0 }
+    /// Exact integer-multiple geometry so every row (including first & last) centers mathematically
+    /// inside the middle slot (`44..<88` of the `132pt` viewport).
+    private let rowHeight: CGFloat = 44
+    private var containerHeight: CGFloat { rowHeight * 3 } // 132pt
+    private var verticalInset: CGFloat { (containerHeight - rowHeight) / 2.0 } // 44pt top & 44pt bottom
 
     public init(
         slots: [RollerSlot],
-        selectedBucketID: Binding<String?>,
+        rollerDateID: String?,
+        isSettling: Bool = false,
         photoCountByDayKey: [String: Int],
         appearanceMode: AppAppearanceMode,
+        onRollerDateChanged: @escaping (String?, Bool) -> Void,
         onJumpToDayKey: @escaping (String) -> Void
     ) {
         self.slots = slots
-        self._selectedBucketID = selectedBucketID
+        self.rollerDateID = rollerDateID
+        self.isSettling = isSettling
         self.photoCountByDayKey = photoCountByDayKey
         self.appearanceMode = appearanceMode
+        self.onRollerDateChanged = onRollerDateChanged
         self.onJumpToDayKey = onJumpToDayKey
     }
 
     private var activeSlotID: String {
-        selectedBucketID ?? "ALL_DATES"
+        rollerDateID ?? "ALL_DATES"
     }
 
     private var activeSlotIndex: Int {
@@ -139,214 +159,267 @@ public struct VerticalDateRollerView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 8) {
-            // Vertical scroll-snapping roller drum
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(CullTheme.canvasBackground)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(CullTheme.hairlineBorder, lineWidth: 1)
-                    )
+        ScrollViewReader { scrollProxy in
+            HStack(spacing: 8) {
+                // Vertical scroll-snapping roller drum (exact 132pt height = 3 * 44pt rows)
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(CullTheme.canvasBackground)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                        )
 
-                // Top & bottom subtle gradient fades to emphasize centered slot depth
-                ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: 0) {
-                        ForEach(Array(slots.enumerated()), id: \.element.id) { index, slot in
-                            let distance = abs(index - activeSlotIndex)
-                            let isCentered = (slot.id == activeSlotID)
-                            let scale: CGFloat = isCentered ? 1.05 : (distance == 1 ? 0.89 : 0.80)
-                            let opacity: Double = isCentered ? 1.0 : (distance == 1 ? 0.58 : 0.28)
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(spacing: 0) {
+                            Color.clear.frame(height: verticalInset)
 
-                            Button {
-                                if isCentered {
-                                    showCalendarPopover.toggle()
-                                } else {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.74)) {
-                                        scrolledSlotID = slot.id
-                                        selectedBucketID = slot.bucketID
+                            VStack(spacing: 0) {
+                                ForEach(Array(slots.enumerated()), id: \.element.id) { index, slot in
+                                    let distance = abs(index - activeSlotIndex)
+                                    let isCentered = (slot.id == activeSlotID)
+                                    let scale: CGFloat = isCentered ? 1.06 : (distance == 1 ? 0.88 : 0.78)
+                                    let opacity: Double = isCentered ? 1.0 : (distance == 1 ? 0.56 : 0.25)
+
+                                    Button {
+                                        if isCentered {
+                                            showCalendarPopover.toggle()
+                                        } else {
+                                            scrollToCenteredSlot(slot, proxy: scrollProxy, immediateCommit: false)
+                                        }
+                                    } label: {
+                                        HStack(spacing: 7) {
+                                            Text(slot.title)
+                                                .font(.system(size: isCentered ? 13 : 11.5, weight: isCentered ? .semibold : .regular))
+                                                .foregroundStyle(isCentered ? CullTheme.primaryText : CullTheme.secondaryText)
+                                                .lineLimit(1)
+
+                                            Text("·")
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(CullTheme.mutedText)
+
+                                            Text(slot.subtitle)
+                                                .font(.system(size: isCentered ? 10.5 : 9.5, design: .monospaced))
+                                                .foregroundStyle(isCentered ? CullTheme.secondaryText : CullTheme.mutedText)
+                                                .lineLimit(1)
+
+                                            if isCentered {
+                                                Image(systemName: isSettling ? "clock" : "calendar")
+                                                    .font(.system(size: 10.5, weight: .medium))
+                                                    .foregroundStyle(CullTheme.secondaryText)
+                                                    .padding(.leading, 2)
+                                            }
+                                        }
+                                        .padding(.horizontal, 20)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: rowHeight)
+                                        .background(
+                                            GeometryReader { rowGeo in
+                                                Color.clear.preference(
+                                                    key: RollerRowCenterPreferenceKey.self,
+                                                    value: [slot.id: rowGeo.frame(in: .named("DateRollerViewport")).midY]
+                                                )
+                                            }
+                                        )
+                                        .contentShape(Rectangle())
+                                        .scaleEffect(scale)
+                                        .opacity(opacity)
+                                        .animation(.spring(response: 0.26, dampingFraction: 0.72), value: activeSlotID)
                                     }
+                                    .buttonStyle(.plain)
+                                    .id(slot.id)
+                                    .help(isCentered ? "Click to open full calendar view" : "Click to jump to \(slot.title)")
                                 }
-                            } label: {
-                                HStack(spacing: 7) {
-                                    Text(slot.title)
-                                        .font(.system(size: isCentered ? 12.5 : 11, weight: isCentered ? .semibold : .regular))
-                                        .foregroundStyle(isCentered ? CullTheme.primaryText : CullTheme.secondaryText)
-                                        .lineLimit(1)
-
-                                    Text("·")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(CullTheme.mutedText)
-
-                                    Text(slot.subtitle)
-                                        .font(.system(size: isCentered ? 10.5 : 9.5, design: .monospaced))
-                                        .foregroundStyle(isCentered ? CullTheme.secondaryText : CullTheme.mutedText)
-                                        .lineLimit(1)
-
-                                    if isCentered {
-                                        Image(systemName: "calendar")
-                                            .font(.system(size: 10, weight: .medium))
-                                            .foregroundStyle(CullTheme.secondaryText)
-                                            .padding(.leading, 2)
-                                    }
-                                }
-                                .padding(.horizontal, 14)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: slotHeight)
-                                .contentShape(Rectangle())
-                                .scaleEffect(scale)
-                                .opacity(opacity)
-                                .animation(.spring(response: 0.28, dampingFraction: 0.72), value: activeSlotID)
                             }
-                            .buttonStyle(.plain)
-                            .id(slot.id)
-                            .help(isCentered ? "Click to open full calendar view" : "Click to jump to \(slot.title)")
+                            .scrollTargetLayout()
+
+                            Color.clear.frame(height: verticalInset)
                         }
                     }
-                    .scrollTargetLayout()
-                    .padding(.vertical, verticalInset)
-                }
-                .scrollTargetBehavior(.viewAligned)
-                .scrollPosition(id: $scrolledSlotID, anchor: .center)
-                .frame(height: rollerHeight)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                // Centered Active Slot Frame: Top & bottom crisp horizontal lines + inward triangles (`▶ [ Date ] ◀`)
-                VStack(spacing: 0) {
-                    Rectangle()
-                        .fill(CullTheme.strongBorder)
-                        .frame(height: 1)
-
-                    HStack {
-                        Image(systemName: "arrowtriangle.right.fill")
-                            .font(.system(size: 7.5))
-                            .foregroundStyle(CullTheme.primaryText.opacity(0.85))
-                            .padding(.leading, 7)
-
-                        Spacer()
-
-                        Image(systemName: "arrowtriangle.left.fill")
-                            .font(.system(size: 7.5))
-                            .foregroundStyle(CullTheme.primaryText.opacity(0.85))
-                            .padding(.trailing, 7)
-                    }
-                    .frame(height: slotHeight)
-                    .background(CullTheme.controlActive.opacity(0.24))
-
-                    Rectangle()
-                        .fill(CullTheme.strongBorder)
-                        .frame(height: 1)
-                }
-                .padding(.horizontal, 1)
-                .allowsHitTesting(false)
-            }
-            .frame(minWidth: 310, maxWidth: 420, minHeight: rollerHeight, maxHeight: rollerHeight)
-            .popover(isPresented: $showCalendarPopover, arrowEdge: .bottom) {
-                PhotoMonthCalendarView(
-                    mode: .jumpToDate(
-                        highlightedStartKey: activeSlot?.startDayKey,
-                        highlightedEndKey: activeSlot?.endDayKey,
-                        onSelectDayKey: { dayKey in
-                            onJumpToDayKey(dayKey)
-                            showCalendarPopover = false
+                    .coordinateSpace(name: "DateRollerViewport")
+                    .frame(height: containerHeight)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .onPreferenceChange(RollerRowCenterPreferenceKey.self) { centers in
+                        guard !isProgrammaticScroll, !centers.isEmpty else { return }
+                        let targetCenterY = containerHeight / 2.0 // 66pt
+                        guard let closest = centers.min(by: { abs($0.value - targetCenterY) < abs($1.value - targetCenterY) }) else {
+                            return
                         }
-                    ),
-                    photoCountByDayKey: photoCountByDayKey,
-                    appearanceMode: appearanceMode
-                )
-            }
+                        if closest.key != activeSlotID,
+                           let matchedSlot = slots.first(where: { $0.id == closest.key }) {
+                            lastManualRollerID = closest.key
+                            onRollerDateChanged(matchedSlot.bucketID, false)
+                        }
+                        // Gently center-snap once manual trackpad/wheel momentum pauses
+                        let offsetFromCenter = abs(closest.value - targetCenterY)
+                        if offsetFromCenter > 1.0 {
+                            scheduleManualCenterSnap(targetID: closest.key, proxy: scrollProxy)
+                        }
+                    }
 
-            // Compact vertical up/down stepper column
-            VStack(spacing: 4) {
-                Button {
-                    step(by: -1)
-                } label: {
-                    Image(systemName: "chevron.up")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(activeSlotIndex > 0 ? CullTheme.primaryText : CullTheme.mutedText)
-                        .frame(width: 24, height: 34)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(CullTheme.elevatedSurface)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                        .stroke(CullTheme.hairlineBorder, lineWidth: 1)
-                                )
-                        )
-                }
-                .buttonStyle(.plain)
-                .disabled(activeSlotIndex <= 0)
-                .help("Previous date window")
+                    // Centered Active Slot Frame: Top & bottom crisp horizontal lines + inward triangles (`▶ [ Date ] ◀`)
+                    VStack(spacing: 0) {
+                        Rectangle()
+                            .fill(CullTheme.strongBorder)
+                            .frame(height: 1)
 
-                Button {
-                    showCalendarPopover.toggle()
-                } label: {
-                    Image(systemName: "calendar")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(showCalendarPopover ? CullTheme.primaryText : CullTheme.secondaryText)
-                        .frame(width: 24, height: 34)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(showCalendarPopover ? CullTheme.controlActive : CullTheme.elevatedSurface)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                        .stroke(showCalendarPopover ? CullTheme.strongBorder : CullTheme.hairlineBorder, lineWidth: 1)
-                                )
-                        )
-                }
-                .buttonStyle(.plain)
-                .help("Open expanded month calendar")
+                        HStack {
+                            Image(systemName: "arrowtriangle.right.fill")
+                                .font(.system(size: 8))
+                                .foregroundStyle(CullTheme.primaryText.opacity(0.88))
+                                .padding(.leading, 8)
 
-                Button {
-                    step(by: 1)
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(activeSlotIndex < slots.count - 1 ? CullTheme.primaryText : CullTheme.mutedText)
-                        .frame(width: 24, height: 34)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(CullTheme.elevatedSurface)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                        .stroke(CullTheme.hairlineBorder, lineWidth: 1)
-                                )
-                        )
+                            Spacer()
+
+                            Image(systemName: "arrowtriangle.left.fill")
+                                .font(.system(size: 8))
+                                .foregroundStyle(CullTheme.primaryText.opacity(0.88))
+                                .padding(.trailing, 8)
+                        }
+                        .frame(height: rowHeight)
+                        .background(CullTheme.controlActive.opacity(0.24))
+
+                        Rectangle()
+                            .fill(CullTheme.strongBorder)
+                            .frame(height: 1)
+                    }
+                    .padding(.horizontal, 1)
+                    .allowsHitTesting(false)
                 }
-                .buttonStyle(.plain)
-                .disabled(activeSlotIndex >= slots.count - 1)
-                .help("Next date window")
-            }
-        }
-        .onAppear {
-            scrolledSlotID = activeSlotID
-        }
-        .onChange(of: scrolledSlotID) { _, newScrolled in
-            guard let newScrolled else { return }
-            if let slot = slots.first(where: { $0.id == newScrolled }),
-               selectedBucketID != slot.bucketID {
-                withAnimation(.spring(response: 0.25, dampingFraction: 0.78)) {
-                    selectedBucketID = slot.bucketID
+                .frame(minWidth: 320, maxWidth: 430, minHeight: containerHeight, maxHeight: containerHeight)
+                .popover(isPresented: $showCalendarPopover, arrowEdge: .bottom) {
+                    PhotoMonthCalendarView(
+                        mode: .jumpToDate(
+                            highlightedStartKey: activeSlot?.startDayKey,
+                            highlightedEndKey: activeSlot?.endDayKey,
+                            onSelectDayKey: { dayKey in
+                                onJumpToDayKey(dayKey)
+                                showCalendarPopover = false
+                            }
+                        ),
+                        photoCountByDayKey: photoCountByDayKey,
+                        appearanceMode: appearanceMode
+                    )
+                }
+
+                // Compact vertical up / calendar / down stepper column (matching 132pt drum height)
+                VStack(spacing: 5) {
+                    Button {
+                        step(by: -1, proxy: scrollProxy)
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(activeSlotIndex > 0 ? CullTheme.primaryText : CullTheme.mutedText)
+                            .frame(width: 26, height: 40)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(CullTheme.elevatedSurface)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(activeSlotIndex <= 0)
+                    .help("Previous date window")
+
+                    Button {
+                        showCalendarPopover.toggle()
+                    } label: {
+                        Image(systemName: "calendar")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(showCalendarPopover ? CullTheme.primaryText : CullTheme.secondaryText)
+                            .frame(width: 26, height: 40)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(showCalendarPopover ? CullTheme.controlActive : CullTheme.elevatedSurface)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .stroke(showCalendarPopover ? CullTheme.strongBorder : CullTheme.hairlineBorder, lineWidth: 1)
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open expanded month calendar")
+
+                    Button {
+                        step(by: 1, proxy: scrollProxy)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(activeSlotIndex < slots.count - 1 ? CullTheme.primaryText : CullTheme.mutedText)
+                            .frame(width: 26, height: 40)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(CullTheme.elevatedSurface)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(activeSlotIndex >= slots.count - 1)
+                    .help("Next date window")
                 }
             }
-        }
-        .onChange(of: selectedBucketID) { _, newBucket in
-            let targetID = newBucket ?? "ALL_DATES"
-            if scrolledSlotID != targetID {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.76)) {
-                    scrolledSlotID = targetID
+            .onAppear {
+                DispatchQueue.main.async {
+                    scrollProxy.scrollTo(activeSlotID, anchor: .center)
+                }
+            }
+            .onChange(of: rollerDateID) { _, newBucket in
+                let targetID = newBucket ?? "ALL_DATES"
+                if targetID == lastManualRollerID {
+                    lastManualRollerID = nil
+                    return
+                }
+                if !isProgrammaticScroll {
+                    // External jump (e.g., Calendar Popover pick or Step Span reset) -> center cleanly
+                    manualSnapTask?.cancel()
+                    animateScrollToCenter(targetID: targetID, proxy: scrollProxy)
                 }
             }
         }
     }
 
-    private func step(by delta: Int) {
+    private func step(by delta: Int, proxy: ScrollViewProxy) {
         guard !slots.isEmpty else { return }
         let next = min(max(activeSlotIndex + delta, 0), slots.count - 1)
         let target = slots[next]
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.74)) {
-            scrolledSlotID = target.id
-            selectedBucketID = target.bucketID
+        scrollToCenteredSlot(target, proxy: proxy, immediateCommit: false)
+    }
+
+    private func scrollToCenteredSlot(_ slot: RollerSlot, proxy: ScrollViewProxy, immediateCommit: Bool) {
+        manualSnapTask?.cancel()
+        onRollerDateChanged(slot.bucketID, immediateCommit)
+        animateScrollToCenter(targetID: slot.id, proxy: proxy)
+    }
+
+    private func scheduleManualCenterSnap(targetID: String, proxy: ScrollViewProxy) {
+        manualSnapTask?.cancel()
+        manualSnapTask = Task {
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                animateScrollToCenter(targetID: targetID, proxy: proxy)
+            }
+        }
+    }
+
+    private func animateScrollToCenter(targetID: String, proxy: ScrollViewProxy) {
+        programmaticResetTask?.cancel()
+        isProgrammaticScroll = true
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+            proxy.scrollTo(targetID, anchor: .center)
+        }
+        programmaticResetTask = Task {
+            try? await Task.sleep(nanoseconds: 340_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                isProgrammaticScroll = false
+            }
         }
     }
 }

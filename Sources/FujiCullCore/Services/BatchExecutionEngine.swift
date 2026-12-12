@@ -827,4 +827,126 @@ public struct BatchExecutionEngine: Sendable {
             : "\(stem)_\(UUID().uuidString.prefix(8)).\(ext)"
         return directory.appendingPathComponent(fallbackName)
     }
+
+    // MARK: - Multi-Folder Planning & Execution (Unified EDITING/ Workspace)
+
+    /// Groups staged pairs by their individual shoot folder (`EDITING/<relativePath>/`) and builds an independent
+    /// mirrored `ExecutionPlan` per folder so every photo mirrors to its own `FINAL/<relativePath>/` destination.
+    public func buildMultiFolderPlan(
+        editingRoot: URL?,
+        finalRoot: URL?,
+        pairs: [PhotoPair],
+        decisions: [String: CullFlag],
+        miscMaxFileSizeMB: Double = 4.0
+    ) -> MultiFolderExecutionPlan {
+        // Group all pairs that have a valid staged flag by their owning shoot folder
+        var pairsByFolder: [URL: [PhotoPair]] = [:]
+        for pair in pairs {
+            guard let flag = decisions[pair.id], flag.isValid(for: pair) else { continue }
+            guard let folderURL = pair.shootFolderURL ?? pair.rawURL?.deletingLastPathComponent() ?? pair.jpegURL?.deletingLastPathComponent() else {
+                continue
+            }
+            let canonical = PathMirrorService.canonicalDirectoryURL(folderURL)
+            pairsByFolder[canonical, default: []].append(pair)
+        }
+
+        let sortedFolders = pairsByFolder.keys.sorted { lhs, rhs in
+            let lRel = editingRoot.flatMap { PathMirrorService.relativePath(from: $0, to: lhs) } ?? lhs.path
+            let rRel = editingRoot.flatMap { PathMirrorService.relativePath(from: $0, to: rhs) } ?? rhs.path
+            return lRel.localizedStandardCompare(rRel) == .orderedAscending
+        }
+
+        var plans: [ExecutionPlan] = []
+        for folder in sortedFolders {
+            let folderPairs = pairsByFolder[folder] ?? []
+            let folderPairIDs = Set(folderPairs.map(\.id))
+            let folderDecisions = decisions.filter { folderPairIDs.contains($0.key) }
+            let plan = buildPlan(
+                shootFolder: folder,
+                editingRoot: editingRoot,
+                finalRoot: finalRoot,
+                pairs: folderPairs,
+                decisions: folderDecisions,
+                miscMaxFileSizeMB: miscMaxFileSizeMB
+            )
+            if !plan.isEmpty {
+                plans.append(plan)
+            }
+        }
+
+        return MultiFolderExecutionPlan(folderPlans: plans)
+    }
+
+    /// Executes staged operations across one or multiple shoot folders sequentially off the main thread,
+    /// mirroring each shoot to its own `FINAL/<relativePath>/` and handling per-folder pass counters,
+    /// empty mirrored `EDITING/jpegs/` pruning, empty editing folder cleanup, and `.cull_state.json`.
+    public func executeMultiFolder(
+        plan: MultiFolderExecutionPlan,
+        allPairs: [PhotoPair],
+        decisions: [String: CullFlag],
+        existingConfirmedKeepBoth: Set<String> = [],
+        conflictStrategy: ConflictResolutionStrategy,
+        editingRoot: URL? = nil,
+        lensCorrectionEnabled: Bool = true,
+        miscMaxFileSizeMB: Double = 4.0,
+        appendPassCounter: Bool = false,
+        deleteEmptyEditingFolder: Bool = false,
+        onProgress: @escaping @Sendable (ExecutionProgress) -> Void
+    ) async -> MultiFolderBatchExecutionResult {
+        let totalOps = max(1, plan.operations.count)
+        var completedOffset = 0
+        var outcomes: [FolderExecutionOutcome] = []
+
+        for folderPlan in plan.folderPlans {
+            let canonicalFolder = PathMirrorService.canonicalDirectoryURL(folderPlan.shootFolder)
+            let folderPairIDs = Set(
+                allPairs
+                    .filter { pair in
+                        guard let url = pair.shootFolderURL else { return false }
+                        return PathMirrorService.canonicalDirectoryURL(url) == canonicalFolder
+                    }
+                    .map(\.id)
+            )
+            let folderDecisions = decisions.filter { folderPairIDs.contains($0.key) }
+            let folderConfirmed = existingConfirmedKeepBoth.filter { folderPairIDs.contains($0) }
+            let folderOpCount = folderPlan.operations.count
+            let baseCompleted = completedOffset
+
+            let folderResult = await execute(
+                plan: folderPlan,
+                decisions: folderDecisions,
+                existingConfirmedKeepBoth: folderConfirmed,
+                conflictStrategy: conflictStrategy,
+                editingRoot: editingRoot,
+                lensCorrectionEnabled: lensCorrectionEnabled,
+                miscMaxFileSizeMB: miscMaxFileSizeMB,
+                appendPassCounter: appendPassCounter,
+                deleteEmptyEditingFolder: deleteEmptyEditingFolder
+            ) { localProgress in
+                let overallCompleted = min(totalOps, baseCompleted + localProgress.completed)
+                let label = plan.isMultiFolder
+                    ? "[\(folderPlan.relativePath)] \(localProgress.currentFileName)"
+                    : localProgress.currentFileName
+                onProgress(
+                    ExecutionProgress(
+                        completed: overallCompleted,
+                        total: totalOps,
+                        currentFileName: label
+                    )
+                )
+            }
+
+            completedOffset += folderOpCount
+            outcomes.append(
+                FolderExecutionOutcome(
+                    relativePath: folderPlan.relativePath,
+                    shootFolder: folderPlan.shootFolder,
+                    result: folderResult
+                )
+            )
+        }
+
+        onProgress(ExecutionProgress(completed: totalOps, total: totalOps, currentFileName: "Done"))
+        return MultiFolderBatchExecutionResult(folderOutcomes: outcomes)
+    }
 }

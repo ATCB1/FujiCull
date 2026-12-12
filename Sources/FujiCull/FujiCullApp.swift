@@ -72,7 +72,7 @@ struct FujiCullApp: App {
 
                 Divider()
 
-                Button("Rescan Shoot Folder") {
+                Button("Rescan Editing Workspace") {
                     viewModel.rescanCurrentFolder()
                 }
                 .keyboardShortcut("r", modifiers: [.command])
@@ -82,7 +82,7 @@ struct FujiCullApp: App {
                 Button("Review & Execute Staged Actions…") {
                     viewModel.openReviewAndExecute()
                 }
-                .disabled(viewModel.pendingActionCount == 0 || viewModel.currentShootFolder == nil)
+                .disabled(viewModel.pendingActionCount == 0 || (viewModel.editingRoot == nil && viewModel.currentShootFolder == nil))
             }
 
             CommandGroup(replacing: .undoRedo) {

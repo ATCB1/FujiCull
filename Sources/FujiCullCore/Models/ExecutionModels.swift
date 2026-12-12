@@ -283,3 +283,86 @@ public struct BatchExecutionResult: Sendable {
         self.folderPostActionNote = folderPostActionNote
     }
 }
+
+/// Aggregated execution plan spanning one or multiple shoot folders inside the unified `EDITING/` workspace.
+public struct MultiFolderExecutionPlan: Sendable {
+    public let folderPlans: [ExecutionPlan]
+
+    public init(folderPlans: [ExecutionPlan]) {
+        self.folderPlans = folderPlans
+    }
+
+    public var isEmpty: Bool { folderPlans.isEmpty || stagedPairCount == 0 }
+    public var isMultiFolder: Bool { folderPlans.count > 1 }
+    public var stagedPairCount: Int { folderPlans.reduce(0) { $0 + $1.stagedPairCount } }
+    public var jpegsMovingToFinalCount: Int { folderPlans.reduce(0) { $0 + $1.jpegsMovingToFinalCount } }
+    public var jpegsMovingToMiscUntouchedCount: Int { folderPlans.reduce(0) { $0 + $1.jpegsMovingToMiscUntouchedCount } }
+    public var jpegsCompressingToMiscCount: Int { folderPlans.reduce(0) { $0 + $1.jpegsCompressingToMiscCount } }
+    public var rawsConvertingToMiscCount: Int { folderPlans.reduce(0) { $0 + $1.rawsConvertingToMiscCount } }
+    public var jpegsMovingToLocalJPEGCount: Int { folderPlans.reduce(0) { $0 + $1.jpegsMovingToLocalJPEGCount } }
+    public var jpegsAlreadyMirroredKeepBothCount: Int { folderPlans.reduce(0) { $0 + $1.jpegsAlreadyMirroredKeepBothCount } }
+    public var keepBothTotalCount: Int { folderPlans.reduce(0) { $0 + $1.keepBothPairIDs.count } }
+    public var rawsStayingCount: Int { folderPlans.reduce(0) { $0 + $1.rawsStayingCount } }
+    public var rawsMovingToTrashCount: Int { folderPlans.reduce(0) { $0 + $1.rawsMovingToTrashCount } }
+    public var jpegsMovingToTrashCount: Int { folderPlans.reduce(0) { $0 + $1.jpegsMovingToTrashCount } }
+    public var totalExportsToMiscCount: Int { folderPlans.reduce(0) { $0 + $1.totalExportsToMiscCount } }
+    public var totalFilesMovingToTrashCount: Int { folderPlans.reduce(0) { $0 + $1.totalFilesMovingToTrashCount } }
+
+    public var operations: [PlannedFileOperation] { folderPlans.flatMap(\.operations) }
+    public var conflicts: [FileConflict] { folderPlans.flatMap(\.conflicts) }
+    public var blockingErrors: [String] { Array(Set(folderPlans.flatMap(\.blockingErrors))).sorted() }
+    public var hasConflicts: Bool { !conflicts.isEmpty }
+    public var hasBlockingErrors: Bool { !blockingErrors.isEmpty }
+}
+
+public struct FolderExecutionOutcome: Identifiable, Sendable {
+    public var id: String { shootFolder.path }
+    public let relativePath: String
+    public let shootFolder: URL
+    public let result: BatchExecutionResult
+
+    public init(relativePath: String, shootFolder: URL, result: BatchExecutionResult) {
+        self.relativePath = relativePath
+        self.shootFolder = shootFolder
+        self.result = result
+    }
+}
+
+public struct MultiFolderBatchExecutionResult: Sendable {
+    public let folderOutcomes: [FolderExecutionOutcome]
+
+    public init(folderOutcomes: [FolderExecutionOutcome]) {
+        self.folderOutcomes = folderOutcomes
+    }
+
+    public var movedToFinalCount: Int { folderOutcomes.reduce(0) { $0 + $1.result.movedToFinalCount } }
+    public var exportedToMiscCount: Int { folderOutcomes.reduce(0) { $0 + $1.result.exportedToMiscCount } }
+    public var compressedToMiscCount: Int { folderOutcomes.reduce(0) { $0 + $1.result.compressedToMiscCount } }
+    public var convertedRAWToMiscCount: Int { folderOutcomes.reduce(0) { $0 + $1.result.convertedRAWToMiscCount } }
+    public var movedToLocalJPEGCount: Int { folderOutcomes.reduce(0) { $0 + $1.result.movedToLocalJPEGCount } }
+    public var confirmedKeepBothCount: Int { folderOutcomes.reduce(0) { $0 + $1.result.confirmedKeepBothCount } }
+    public var movedToTrashCount: Int { folderOutcomes.reduce(0) { $0 + $1.result.movedToTrashCount } }
+    public var rawsKeptInPlaceCount: Int { folderOutcomes.reduce(0) { $0 + $1.result.rawsKeptInPlaceCount } }
+    public var skippedCount: Int { folderOutcomes.reduce(0) { $0 + $1.result.skippedCount } }
+    public var failures: [OperationFailure] { folderOutcomes.flatMap(\.result.failures) }
+    public var allSucceeded: Bool { folderOutcomes.allSatisfy(\.result.allSucceeded) }
+    public var allStateFilesRemoved: Bool { folderOutcomes.allSatisfy(\.result.stateFileRemoved) }
+    public var folderNotes: [(relativePath: String, note: String, deletedEmpty: Bool)] {
+        folderOutcomes.compactMap { outcome in
+            guard let note = outcome.result.folderPostActionNote else { return nil }
+            return (outcome.relativePath, note, outcome.result.deletedEmptyShootFolder)
+        }
+    }
+    public var renamedFolders: [URL: URL] {
+        var map: [URL: URL] = [:]
+        for outcome in folderOutcomes {
+            if let renamed = outcome.result.renamedShootFolderURL {
+                map[PathMirrorService.canonicalDirectoryURL(outcome.shootFolder)] = PathMirrorService.canonicalDirectoryURL(renamed)
+            }
+        }
+        return map
+    }
+    public var deletedFolders: Set<URL> {
+        Set(folderOutcomes.filter(\.result.deletedEmptyShootFolder).map { PathMirrorService.canonicalDirectoryURL($0.shootFolder) })
+    }
+}

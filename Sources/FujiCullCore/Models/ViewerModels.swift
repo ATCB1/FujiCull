@@ -98,8 +98,10 @@ public struct ViewportTransform: Equatable, Sendable {
     public var scale: CGFloat
     public var focalPoint: CGPoint
 
-    public static let minScale: CGFloat = 0.05
+    public static let minScale: CGFloat = 0.02
     public static let maxScale: CGFloat = 8.0
+    /// Minimum zoom allowed relative to Fit-to-View (`0.5` = 50% of Fit zoom).
+    public static let minFitMultiplier: CGFloat = 0.5
 
     public static let fit = ViewportTransform(
         isFitToView: true,
@@ -134,6 +136,46 @@ public struct ViewportTransform: Equatable, Sendable {
     /// Effective display scale given the viewport's fit scale.
     public func effectiveScale(forFitScale fitScale: CGFloat) -> CGFloat {
         isFitToView ? fitScale : scale
+    }
+
+    /// Lowest allowed scale for a viewport with `fitScale` (50% of Fit zoom).
+    public static func minAllowedScale(forFitScale fitScale: CGFloat) -> CGFloat {
+        max(Self.minScale, fitScale * Self.minFitMultiplier)
+    }
+
+    /// Steps zoom in by `factor`, snapping cleanly to `.fit` when crossing back up through Fit
+    /// and keeping focalPoint centered whenever `<= 1.0× Fit`.
+    public func zoomedIn(fitScale: CGFloat, factor: CGFloat = 1.25) -> ViewportTransform {
+        let current = effectiveScale(forFitScale: fitScale)
+        let rawNext = min(current * factor, Self.maxScale)
+        if !isFitToView && current < fitScale && rawNext >= fitScale * 0.97 && rawNext <= fitScale * 1.05 {
+            return .fit
+        }
+        let centeredFocal = rawNext <= fitScale ? CGPoint(x: 0.5, y: 0.5) : focalPoint
+        return ViewportTransform(isFitToView: false, scale: rawNext, focalPoint: centeredFocal)
+    }
+
+    /// Steps zoom out by `factor` down to `50% of Fit` (`0.5 × fitScale`),
+    /// re-centering pan offset whenever `<= 1.0× Fit`.
+    public func zoomedOut(fitScale: CGFloat, factor: CGFloat = 1.25) -> ViewportTransform {
+        let current = effectiveScale(forFitScale: fitScale)
+        let minAllowed = Self.minAllowedScale(forFitScale: fitScale)
+        let rawNext = max(current / factor, minAllowed)
+        if !isFitToView && current > fitScale && rawNext <= fitScale * 1.03 && rawNext >= fitScale * 0.96 {
+            return .fit
+        }
+        let centeredFocal = rawNext <= fitScale ? CGPoint(x: 0.5, y: 0.5) : focalPoint
+        return ViewportTransform(isFitToView: false, scale: rawNext, focalPoint: centeredFocal)
+    }
+
+    /// Concise zoom label (`Fit`, `50% Fit`..`99% Fit`, or `100%`..`800%`).
+    public func displayLabel(forFitScale fitScale: CGFloat) -> String {
+        if isFitToView { return "Fit" }
+        if fitScale > 0 && scale < fitScale * 0.99 {
+            let pctOfFit = max(50, Int(round((scale / fitScale) * 100.0)))
+            return "\(pctOfFit)% Fit"
+        }
+        return "\(Int(round(scale * 100.0)))%"
     }
 
     /// Clamps a normalized focal point so the image stays framed cleanly inside the viewport.

@@ -55,21 +55,68 @@ public enum PairType: String, Codable, Hashable, Sendable {
     }
 }
 
+public enum EditingMediaFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case jpegsOnly
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .all: return "All"
+        case .jpegsOnly: return "JPEGs"
+        }
+    }
+}
+
 public struct PhotoPair: Identifiable, Hashable, Sendable {
-    /// Deterministic case-insensitive base filename key (e.g., "dscf1605").
+    /// Deterministic globally unique key across the Editing Root
+    /// (e.g. `"japan_trip/day_01::1 - day_01"`, or `"dscf1605"` when scanned standalone).
     public let id: String
 
-    /// Original display base filename without extension (e.g., "DSCF1605").
+    /// Folder-local case-insensitive base filename key (e.g., `"dscf1605"`), used inside `.cull_state.json`.
+    public let localPairKey: String
+
+    /// Original display base filename without extension (e.g., `"DSCF1605"` or `"1 - 2026-12-10"`).
     public let baseName: String
 
     public let rawURL: URL?
     public let jpegURL: URL?
 
-    public init(id: String, baseName: String, rawURL: URL?, jpegURL: URL?) {
+    /// Canonical shoot folder URL inside `EDITING/` owning this shot (`EDITING/<relativePath>/`).
+    public let shootFolderURL: URL?
+
+    /// Exact relative path from `EDITING/` to `shootFolderURL` (e.g., `"Japan_Trip/Day_01"`).
+    public let relativeFolderPath: String
+
+    public init(
+        id: String,
+        baseName: String,
+        rawURL: URL?,
+        jpegURL: URL?,
+        localPairKey: String? = nil,
+        shootFolderURL: URL? = nil,
+        relativeFolderPath: String = ""
+    ) {
         self.id = id
+        self.localPairKey = localPairKey ?? baseName.lowercased()
         self.baseName = baseName
         self.rawURL = rawURL
         self.jpegURL = jpegURL
+        self.shootFolderURL = shootFolderURL
+        self.relativeFolderPath = relativeFolderPath
+    }
+
+    public static func makeGlobalID(relativeFolderPath: String, localPairKey: String) -> String {
+        relativeFolderPath.isEmpty ? localPairKey : "\(relativeFolderPath.lowercased())::\(localPairKey)"
+    }
+
+    /// Extracts the folder-local key from a possibly folder-prefixed pair ID.
+    public static func extractLocalKey(from pairID: String) -> String {
+        if let range = pairID.range(of: "::", options: .backwards) {
+            return String(pairID[range.upperBound...])
+        }
+        return pairID
     }
 
     public var hasRAW: Bool { rawURL != nil }
