@@ -212,12 +212,17 @@ public struct JPEGCompressionService: Sendable {
         var bestWithinCeiling: Data?
         var smallestOverall: Data?
 
-        for _ in 0..<8 {
-            let mid = (low + high) * 0.5
-            guard let rawEncoded = encodeAtQuality(mid, maxPixelSize) else {
+        for iteration in 0..<8 {
+            let quality = (iteration == 0) ? 0.82 : (low + high) * 0.5
+            let candidate: Data? = autoreleasepool {
+                guard let rawEncoded = encodeAtQuality(quality, maxPixelSize) else {
+                    return nil
+                }
+                return Self.splicePreservedMetadata(preservedSegments, into: rawEncoded)
+            }
+            guard let candidate else {
                 break
             }
-            let candidate = Self.splicePreservedMetadata(preservedSegments, into: rawEncoded)
             let size = Int64(candidate.count)
 
             if smallestOverall == nil || candidate.count < smallestOverall!.count {
@@ -229,9 +234,9 @@ public struct JPEGCompressionService: Sendable {
                 if size >= targetMin && size <= targetMax {
                     return candidate
                 }
-                low = mid
+                low = quality
             } else {
-                high = mid
+                high = quality
             }
         }
 
@@ -324,11 +329,14 @@ public struct JPEGCompressionService: Sendable {
         fromJPEGOrRAF url: URL,
         normalizeOrientationToUp: Bool
     ) -> PreservedJPEGSegments {
-        guard let handle = try? FileHandle(forReadingFrom: url),
-              let initial = try? handle.read(upToCount: 512 * 1024) else {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
             return PreservedJPEGSegments(exifAPP1Segment: nil, iptcAPP13Segments: [])
         }
         defer { try? handle.close() }
+
+        guard let initial = try? handle.read(upToCount: 512 * 1024) else {
+            return PreservedJPEGSegments(exifAPP1Segment: nil, iptcAPP13Segments: [])
+        }
 
         let jpegHeaderData: Data
         if initial.count >= 92 && initial.prefix(rafMagic.count) == rafMagic {

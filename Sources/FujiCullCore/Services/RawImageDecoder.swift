@@ -203,10 +203,14 @@ private final class DecodeAsyncGate<T: Sendable>: @unchecked Sendable {
 /// Dedicated bounded GCD decode pool keeping all heavy `CIRAWFilter` and `CIContext` work completely off
 /// Swift's shared cooperative thread pool, bounded to at most 2 concurrent RAW decodes with isolated
 /// per-worker `CIContext` instances and strict `autoreleasepool` scoping.
-private final class BoundedDecodePool: @unchecked Sendable {
+internal final class BoundedDecodePool: @unchecked Sendable {
+    static let shared = BoundedDecodePool()
+
     static let maxConcurrentRAWDecodes = 2
     static let maxConcurrentJPEGDecodes = 4
     static let maxConcurrentThumbnailDecodes = 4
+
+    private init() {}
 
     let rawQueue = DispatchQueue(
         label: "com.fujicull.raw-decode",
@@ -235,7 +239,7 @@ private final class BoundedDecodePool: @unchecked Sendable {
     private let workerLock = NSLock()
     private var idleWorkers: [CIContextWorker] = []
 
-    func withIsolatedWorker<T>(_ body: (CIContextWorker) throws -> T) rethrows -> T {
+    fileprivate func withIsolatedWorker<T>(_ body: (CIContextWorker) throws -> T) rethrows -> T {
         let worker: CIContextWorker = {
             workerLock.lock()
             defer { workerLock.unlock() }
@@ -327,7 +331,7 @@ public struct RawImageDecoder: Sendable {
     public let decodeTimeoutSeconds: TimeInterval
 
     public init(decodeTimeoutSeconds: TimeInterval = RawImageDecoder.defaultDecodeTimeoutSeconds) {
-        self.pool = BoundedDecodePool()
+        self.pool = BoundedDecodePool.shared
         self.decodeTimeoutSeconds = decodeTimeoutSeconds
     }
 

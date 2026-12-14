@@ -48,14 +48,24 @@ public struct PreviewDiskCache: Sendable {
         for url: URL,
         role: ImageRole,
         lensCorrectionEnabled: Bool,
-        maxPixelSize: Int
+        maxPixelSize: Int,
+        fingerprint: FileFingerprint? = nil
     ) -> String {
         let canonical = url.standardizedFileURL.path
-        let attrs = try? FileManager.default.attributesOfItem(atPath: canonical)
-        let modTime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let modTimeMs: Int64
+        let fileSize: Int64
+        if let fingerprint {
+            modTimeMs = fingerprint.modificationTimeMs
+            fileSize = fingerprint.fileSize
+        } else {
+            let freshURL = URL(fileURLWithPath: canonical)
+            let vals = try? freshURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let modTime = vals?.contentModificationDate?.timeIntervalSince1970 ?? 0
+            modTimeMs = Int64(modTime * 1000)
+            fileSize = Int64(vals?.fileSize ?? 0)
+        }
         let lensFlag = (role == .raw && lensCorrectionEnabled) ? "L1" : "L0"
-        let rawInput = "\(canonical)|\(Int64(modTime * 1000))|\(fileSize)|\(role.rawValue)|\(lensFlag)|\(maxPixelSize)"
+        let rawInput = "\(canonical)|\(modTimeMs)|\(fileSize)|\(role.rawValue)|\(lensFlag)|\(maxPixelSize)"
         let digest = SHA256.hash(data: Data(rawInput.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
@@ -68,13 +78,15 @@ public struct PreviewDiskCache: Sendable {
         for url: URL,
         role: ImageRole,
         lensCorrectionEnabled: Bool,
-        maxPixelSize: Int
+        maxPixelSize: Int,
+        fingerprint: FileFingerprint? = nil
     ) -> Bool {
         let key = cacheKey(
             for: url,
             role: role,
             lensCorrectionEnabled: lensCorrectionEnabled,
-            maxPixelSize: maxPixelSize
+            maxPixelSize: maxPixelSize,
+            fingerprint: fingerprint
         )
         return FileManager.default.fileExists(atPath: fileURL(forKey: key).path)
     }
@@ -83,47 +95,52 @@ public struct PreviewDiskCache: Sendable {
         for url: URL,
         role: ImageRole,
         lensCorrectionEnabled: Bool,
-        maxPixelSize: Int
+        maxPixelSize: Int,
+        fingerprint: FileFingerprint? = nil
     ) -> DiskCachedProxy? {
         let key = cacheKey(
             for: url,
             role: role,
             lensCorrectionEnabled: lensCorrectionEnabled,
-            maxPixelSize: maxPixelSize
+            maxPixelSize: maxPixelSize,
+            fingerprint: fingerprint
         )
         let pathURL = fileURL(forKey: key)
-        guard let data = try? Data(contentsOf: pathURL),
-              data.count > Self.headerSize else {
-            return nil
-        }
 
-        // Validate 16-byte header
-        for i in 0..<4 {
-            if data[i] != Self.magic[i] { return nil }
-        }
-        let nativeW = readUInt32LE(data, at: 4)
-        let nativeH = readUInt32LE(data, at: 8)
-        let flags = data[12]
-        let lensSupported = (flags & 0x01) != 0
+        return autoreleasepool {
+            guard let data = try? Data(contentsOf: pathURL),
+                  data.count > Self.headerSize else {
+                return nil
+            }
 
-        let jpegData = data.subdata(in: Self.headerSize..<data.count)
-        guard let source = CGImageSourceCreateWithData(jpegData as CFData, nil) else {
-            return nil
-        }
-        let opts: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
-        guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, opts as CFDictionary) else {
-            return nil
-        }
+            // Validate 16-byte header
+            for i in 0..<4 {
+                if data[i] != Self.magic[i] { return nil }
+            }
+            let nativeW = readUInt32LE(data, at: 4)
+            let nativeH = readUInt32LE(data, at: 8)
+            let flags = data[12]
+            let lensSupported = (flags & 0x01) != 0
 
-        let size = (nativeW > 0 && nativeH > 0)
-            ? CGSize(width: CGFloat(nativeW), height: CGFloat(nativeH))
-            : CGSize(width: CGFloat(cgImage.width), height: CGFloat(cgImage.height))
+            let jpegData = data.subdata(in: Self.headerSize..<data.count)
+            guard let source = CGImageSourceCreateWithData(jpegData as CFData, nil) else {
+                return nil
+            }
+            let opts: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
+            guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, opts as CFDictionary) else {
+                return nil
+            }
 
-        return DiskCachedProxy(
-            image: cgImage,
-            nativePixelSize: size,
-            isLensCorrectionSupported: lensSupported
-        )
+            let size = (nativeW > 0 && nativeH > 0)
+                ? CGSize(width: CGFloat(nativeW), height: CGFloat(nativeH))
+                : CGSize(width: CGFloat(cgImage.width), height: CGFloat(cgImage.height))
+
+            return DiskCachedProxy(
+                image: cgImage,
+                nativePixelSize: size,
+                isLensCorrectionSupported: lensSupported
+            )
+        }
     }
 
     public func storeProxy(
@@ -133,45 +150,49 @@ public struct PreviewDiskCache: Sendable {
         for url: URL,
         role: ImageRole,
         lensCorrectionEnabled: Bool,
-        maxPixelSize: Int
+        maxPixelSize: Int,
+        fingerprint: FileFingerprint? = nil
     ) {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: cacheDirectory.path) {
-            try? fm.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        autoreleasepool {
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: cacheDirectory.path) {
+                try? fm.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+            }
+
+            let mutableData = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(
+                mutableData,
+                UTType.jpeg.identifier as CFString,
+                1,
+                nil
+            ) else {
+                return
+            }
+
+            let props: [CFString: Any] = [
+                kCGImageDestinationLossyCompressionQuality: 0.92
+            ]
+            CGImageDestinationAddImage(dest, image, props as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else { return }
+
+            var payload = Data(capacity: Self.headerSize + mutableData.length)
+            payload.append(contentsOf: Self.magic)
+            appendUInt32LE(UInt32(max(0, Int(round(nativePixelSize.width)))), to: &payload)
+            appendUInt32LE(UInt32(max(0, Int(round(nativePixelSize.height)))), to: &payload)
+            let flags: UInt8 = isLensCorrectionSupported ? 0x01 : 0x00
+            payload.append(flags)
+            payload.append(contentsOf: [0, 0, 0])
+            payload.append(mutableData as Data)
+
+            let key = cacheKey(
+                for: url,
+                role: role,
+                lensCorrectionEnabled: lensCorrectionEnabled,
+                maxPixelSize: maxPixelSize,
+                fingerprint: fingerprint
+            )
+            try? payload.write(to: fileURL(forKey: key), options: [.atomic])
         }
-
-        let mutableData = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(
-            mutableData,
-            UTType.jpeg.identifier as CFString,
-            1,
-            nil
-        ) else {
-            return
-        }
-
-        let props: [CFString: Any] = [
-            kCGImageDestinationLossyCompressionQuality: 0.92
-        ]
-        CGImageDestinationAddImage(dest, image, props as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else { return }
-
-        var payload = Data(capacity: Self.headerSize + mutableData.length)
-        payload.append(contentsOf: Self.magic)
-        appendUInt32LE(UInt32(max(0, Int(round(nativePixelSize.width)))), to: &payload)
-        appendUInt32LE(UInt32(max(0, Int(round(nativePixelSize.height)))), to: &payload)
-        let flags: UInt8 = isLensCorrectionSupported ? 0x01 : 0x00
-        payload.append(flags)
-        payload.append(contentsOf: [0, 0, 0])
-        payload.append(mutableData as Data)
-
-        let key = cacheKey(
-            for: url,
-            role: role,
-            lensCorrectionEnabled: lensCorrectionEnabled,
-            maxPixelSize: maxPixelSize
-        )
-        try? payload.write(to: fileURL(forKey: key), options: [.atomic])
     }
 
     public func stats() -> PreviewDiskCacheStats {
