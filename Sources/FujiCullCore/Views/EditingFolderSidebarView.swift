@@ -28,14 +28,6 @@ public struct EditingFolderSidebarView: View {
         }
     }
 
-    private var totalRAWs: Int {
-        viewModel.candidateShootSummaries.reduce(0) { $0 + $1.rawCount }
-    }
-
-    private var totalJPEGs: Int {
-        viewModel.candidateShootSummaries.reduce(0) { $0 + $1.jpegCount }
-    }
-
     private var canMergeSelected: Bool {
         viewModel.selectedFolderPaths.count >= 2
     }
@@ -185,14 +177,15 @@ public struct EditingFolderSidebarView: View {
             }
 
             // Folder list
+            let visibleSummaries = filteredSummaries
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 3) {
                     // Top anchor: "All Editing Folders"
                     allFoldersRow
 
-                    if !filteredSummaries.isEmpty {
+                    if !visibleSummaries.isEmpty {
                         HStack {
-                            Text("SHOOTS (\(filteredSummaries.count))")
+                            Text("SHOOTS (\(visibleSummaries.count))")
                                 .font(.system(size: 9, weight: .semibold))
                                 .tracking(0.5)
                                 .foregroundStyle(CullTheme.mutedText)
@@ -207,8 +200,8 @@ public struct EditingFolderSidebarView: View {
                         .padding(.top, 8)
                         .padding(.bottom, 2)
 
-                        ForEach(filteredSummaries) { summary in
-                            shootFolderRow(summary: summary)
+                        ForEach(visibleSummaries) { summary in
+                            shootFolderRow(summary: summary, visibleSummaries: visibleSummaries)
                         }
                     } else if viewModel.candidateShootSummaries.isEmpty {
                         Text("No shoot subfolders found inside \(viewModel.editingRoot?.lastPathComponent ?? "EDITING").")
@@ -263,6 +256,12 @@ public struct EditingFolderSidebarView: View {
     private var allFoldersRow: some View {
         let isAllActive = viewModel.selectedFolderPaths.isEmpty
         let totalStaged = viewModel.decisions.count
+        var rawTotal = 0
+        var jpegTotal = 0
+        for summary in viewModel.candidateShootSummaries {
+            rawTotal += summary.rawCount
+            jpegTotal += summary.jpegCount
+        }
 
         return Button {
             resignSearchFocus()
@@ -290,8 +289,8 @@ public struct EditingFolderSidebarView: View {
                 }
 
                 HStack(spacing: 5) {
-                    countBadge("\(totalRAWs) RAW", muted: totalRAWs == 0, pastelGreen: false)
-                    countBadge("\(totalJPEGs) JPG", muted: totalJPEGs == 0, pastelGreen: totalJPEGs == 0 && totalRAWs > 0)
+                    countBadge("\(rawTotal) RAW", muted: rawTotal == 0, pastelGreen: false)
+                    countBadge("\(jpegTotal) JPG", muted: jpegTotal == 0, pastelGreen: jpegTotal == 0 && rawTotal > 0)
                     Spacer()
                     Text("\(viewModel.allWorkspacePairs.count) shots")
                         .font(.system(size: 9.5, design: .monospaced))
@@ -313,7 +312,7 @@ public struct EditingFolderSidebarView: View {
         .buttonStyle(.plain)
     }
 
-    private func shootFolderRow(summary: ShootFolderSummary) -> some View {
+    private func shootFolderRow(summary: ShootFolderSummary, visibleSummaries: [ShootFolderSummary]) -> some View {
         let isSelected = viewModel.selectedFolderPaths.contains(summary.relativePath)
         let zeroJPEGs = summary.hasZeroJPEGs
         let stagedInFolder = viewModel.pendingActionCount(inRelativeFolder: summary.relativePath)
@@ -322,14 +321,14 @@ public struct EditingFolderSidebarView: View {
         return ZStack(alignment: .topTrailing) {
             Button {
                 resignSearchFocus()
-                let flags = NSApp.currentEvent?.modifierFlags ?? []
+                let flags = NSApp?.currentEvent?.modifierFlags ?? []
                 if flags.contains(.shift),
                    let anchor = lastClickedFolderPath,
-                   let startIdx = filteredSummaries.firstIndex(where: { $0.relativePath == anchor }),
-                   let endIdx = filteredSummaries.firstIndex(where: { $0.relativePath == summary.relativePath }) {
+                   let startIdx = visibleSummaries.firstIndex(where: { $0.relativePath == anchor }),
+                   let endIdx = visibleSummaries.firstIndex(where: { $0.relativePath == summary.relativePath }) {
                     let lo = min(startIdx, endIdx)
                     let hi = max(startIdx, endIdx)
-                    let rangePaths = Set(filteredSummaries[lo...hi].map(\.relativePath))
+                    let rangePaths = Set(visibleSummaries[lo...hi].map(\.relativePath))
                     viewModel.setSelectedFolderPaths(rangePaths)
                 } else if flags.contains(.command) {
                     viewModel.toggleFolderSelection(relativePath: summary.relativePath)

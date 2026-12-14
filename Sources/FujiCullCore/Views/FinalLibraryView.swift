@@ -21,10 +21,13 @@ public struct FinalLibraryView: View {
 
             if mainVM.finalRoot == nil {
                 unconfiguredFinalRootView
-            } else if let lightboxItem = libraryVM.currentLightboxItem {
-                lightboxOverlay(item: lightboxItem, hideChrome: hideChrome)
             } else {
-                libraryGridContent(hideChrome: hideChrome)
+                let filtered = libraryVM.filteredItems
+                if let lightboxItem = libraryVM.currentLightboxItem {
+                    lightboxOverlay(item: lightboxItem, hideChrome: hideChrome, filteredItems: filtered)
+                } else {
+                    libraryGridContent(hideChrome: hideChrome, filteredItems: filtered)
+                }
             }
         }
         .onAppear {
@@ -37,10 +40,10 @@ public struct FinalLibraryView: View {
 
     // MARK: - Main Chronological Grid View
 
-    private func libraryGridContent(hideChrome: Bool) -> some View {
+    private func libraryGridContent(hideChrome: Bool, filteredItems: [LibraryPhotoItem]) -> some View {
         VStack(spacing: 0) {
             if !hideChrome {
-                filterControlBar
+                filterControlBar(shownCount: filteredItems.count)
 
                 Rectangle()
                     .fill(CullTheme.hairlineBorder)
@@ -60,7 +63,7 @@ public struct FinalLibraryView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if libraryVM.groupedSections.isEmpty {
+            } else if filteredItems.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "photo.stack")
                         .font(.system(size: 36, weight: .ultraLight))
@@ -76,6 +79,7 @@ public struct FinalLibraryView: View {
                             .foregroundStyle(CullTheme.secondaryText)
                     } else {
                         Button("Reset Filters") {
+                            // V3.4-INTEGRATE: call libraryVM.resetFilters()
                             libraryVM.miscFilter = .all
                             libraryVM.datePreset = .allTime
                             libraryVM.searchQuery = ""
@@ -150,15 +154,15 @@ public struct FinalLibraryView: View {
             }
 
             // Optional collapsible bottom filmstrip in Library View (toggled via Filmstrip button or B)
-            if !hideChrome && libraryVM.isFilmstripVisible && !libraryVM.filteredItems.isEmpty {
-                libraryFilmstripView
+            if !hideChrome && libraryVM.isFilmstripVisible && !filteredItems.isEmpty {
+                libraryFilmstripView(items: filteredItems)
             }
         }
     }
 
     // MARK: - Top Filter Bar
 
-    private var filterControlBar: some View {
+    private func filterControlBar(shownCount: Int) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 // Misc Filter Segmented Control (All / Final Only / Misc Only)
@@ -275,7 +279,7 @@ public struct FinalLibraryView: View {
                 Spacer(minLength: 6)
 
                 // Showing count
-                Text("\(libraryVM.filteredItems.count) shown")
+                Text("\(shownCount) shown")
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(CullTheme.secondaryText)
                     .fixedSize()
@@ -380,7 +384,7 @@ public struct FinalLibraryView: View {
 
     // MARK: - Full-Size Lightbox Inspector
 
-    private func lightboxOverlay(item: LibraryPhotoItem, hideChrome: Bool) -> some View {
+    private func lightboxOverlay(item: LibraryPhotoItem, hideChrome: Bool, filteredItems: [LibraryPhotoItem]) -> some View {
         VStack(spacing: 0) {
             if !hideChrome {
                 // Lightbox Top Bar
@@ -630,17 +634,16 @@ public struct FinalLibraryView: View {
                 }
             }
 
-            if !hideChrome && libraryVM.isFilmstripVisible && !libraryVM.filteredItems.isEmpty {
-                libraryFilmstripView
+            if !hideChrome && libraryVM.isFilmstripVisible && !filteredItems.isEmpty {
+                libraryFilmstripView(items: filteredItems)
             }
         }
     }
 
     // MARK: - Collapsible Bottom Filmstrip for Library View
 
-    private var libraryFilmstripView: some View {
-        let items = libraryVM.filteredItems
-        return VStack(spacing: 0) {
+    private func libraryFilmstripView(items: [LibraryPhotoItem]) -> some View {
+        VStack(spacing: 0) {
             Rectangle()
                 .fill(CullTheme.hairlineBorder)
                 .frame(height: 1)
@@ -785,11 +788,13 @@ private struct LibraryPhotoCard: View {
             Button("Open Full View", action: onOpen)
             Button("Reveal in Finder", action: onRevealInFinder)
         }
+        // V3.4-INTEGRATE: append viewModel.cacheGeneration to thumbnail task id
         .task(id: "\(item.url.path)-\(requestPx)") {
             if let cached = imagePipeline.cachedThumbnail(for: item.url, maxPixelSize: requestPx) {
                 thumb = cached
                 return
             }
+            thumb = nil
             let loaded = await imagePipeline.loadThumbnail(for: item.url, maxPixelSize: requestPx)
             if !Task.isCancelled { thumb = loaded }
         }
@@ -862,11 +867,13 @@ private struct LibraryFilmstripThumb: View {
         )
         .contentShape(Rectangle())
         .onTapGesture(perform: onSelect)
+        // V3.4-INTEGRATE: append viewModel.cacheGeneration to thumbnail task id
         .task(id: item.url.path) {
             if let cached = imagePipeline.cachedThumbnail(for: item.url, maxPixelSize: 220) {
                 thumb = cached
                 return
             }
+            thumb = nil
             let loaded = await imagePipeline.loadThumbnail(for: item.url, maxPixelSize: 220)
             if !Task.isCancelled { thumb = loaded }
         }

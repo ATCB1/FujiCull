@@ -383,7 +383,7 @@ public struct SDCardImportSheet: View {
                                     ),
                                     imagePipeline: importVM.imagePipeline,
                                     onTap: {
-                                        let flags = NSApp.currentEvent?.modifierFlags ?? []
+                                        let flags = NSApp?.currentEvent?.modifierFlags ?? []
                                         importVM.handleItemClick(
                                             item,
                                             isShiftHeld: flags.contains(.shift),
@@ -969,11 +969,15 @@ private struct ImportSelectableTile: View {
         .contentShape(Rectangle())
         .onTapGesture(perform: onTap)
         .task(id: "\(item.thumbnailSourceURL?.path ?? "")-\(requestPx)") {
-            guard let url = item.thumbnailSourceURL else { return }
+            guard let url = item.thumbnailSourceURL else {
+                thumb = nil
+                return
+            }
             if let cached = imagePipeline.cachedThumbnail(for: url, maxPixelSize: requestPx) {
                 thumb = cached
                 return
             }
+            thumb = nil
             let loaded = await imagePipeline.loadThumbnail(for: url, maxPixelSize: requestPx)
             if !Task.isCancelled { thumb = loaded }
         }
@@ -1212,11 +1216,15 @@ private struct ImportGroupThumbnailCell: View {
             }
         }
         .task(id: item.thumbnailSourceURL) {
-            guard let url = item.thumbnailSourceURL else { return }
+            guard let url = item.thumbnailSourceURL else {
+                thumb = nil
+                return
+            }
             if let cached = imagePipeline.cachedThumbnail(for: url, maxPixelSize: 240) {
                 thumb = cached
                 return
             }
+            thumb = nil
             let loaded = await imagePipeline.loadThumbnail(for: url, maxPixelSize: 240)
             if !Task.isCancelled { thumb = loaded }
         }
@@ -1240,6 +1248,7 @@ private struct DraggableGroupSeparatorBar: View {
     let onMergeWithAbove: () -> Void
 
     @ViewState private var isHovering = false
+    @ViewState private var didPushCursor = false
     @ViewState private var dragStartSplit: Int?
     @ViewState private var dragDeltaItems: Int = 0
 
@@ -1272,10 +1281,23 @@ private struct DraggableGroupSeparatorBar: View {
             .onHover { hovering in
                 isHovering = hovering
                 if hovering {
-                    NSCursor.resizeUpDown.push()
+                    if !didPushCursor {
+                        NSCursor.resizeUpDown.push()
+                        didPushCursor = true
+                    }
                 } else {
-                    NSCursor.pop()
+                    if didPushCursor {
+                        NSCursor.pop()
+                        didPushCursor = false
+                    }
                 }
+            }
+            .onDisappear {
+                if didPushCursor {
+                    NSCursor.pop()
+                    didPushCursor = false
+                }
+                isHovering = false
             }
             .gesture(
                 DragGesture(minimumDistance: 2, coordinateSpace: .global)

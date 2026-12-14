@@ -372,6 +372,12 @@ public struct VerticalDateRollerView: View {
                     scrollProxy.scrollTo(activeSlotID, anchor: .center)
                 }
             }
+            .onDisappear {
+                programmaticResetTask?.cancel()
+                programmaticResetTask = nil
+                manualSnapTask?.cancel()
+                manualSnapTask = nil
+            }
             .onChange(of: rollerDateID) { _, newBucket in
                 let targetID = newBucket ?? "ALL_DATES"
                 if targetID == lastManualRollerID {
@@ -473,6 +479,12 @@ public struct PhotoMonthCalendarView: View {
 
     private static let monthNames = Calendar(identifier: .gregorian).monthSymbols
     private static let weekdaySymbols = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
+    private static let shortMonthFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MMM yy"
+        return f
+    }()
 
     public init(
         mode: Mode,
@@ -696,10 +708,11 @@ public struct PhotoMonthCalendarView: View {
             }
 
             // Quick month jump chips when photos span multiple months
-            if availableMonths.count > 1 {
+            let months = availableMonths
+            if months.count > 1 {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
-                        ForEach(availableMonths, id: \.self) { mDate in
+                        ForEach(months, id: \.self) { mDate in
                             let isCurrent = calendar.isDate(mDate, equalTo: displayedMonthStart, toGranularity: .month)
                             Button {
                                 navigateToMonth(mDate)
@@ -1054,10 +1067,7 @@ public struct PhotoMonthCalendarView: View {
     }
 
     private func shortMonthLabel(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "MMM yy"
-        return f.string(from: date)
+        Self.shortMonthFormatter.string(from: date)
     }
 }
 

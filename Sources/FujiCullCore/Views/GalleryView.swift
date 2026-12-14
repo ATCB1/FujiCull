@@ -69,6 +69,9 @@ public struct GalleryView: View {
                     } else {
                         let folderSections = groupByShootFolder(displayItems)
                         let showFolderHeaders = folderSections.count > 1 || viewModel.selectedFolderPaths.isEmpty
+                        let summaryByPath: [String: ShootFolderSummary] = showFolderHeaders
+                            ? Dictionary(viewModel.candidateShootSummaries.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
+                            : [:]
 
                         ScrollViewReader { proxy in
                             ScrollView {
@@ -76,7 +79,7 @@ public struct GalleryView: View {
                                     LazyVStack(alignment: .leading, spacing: 20) {
                                         ForEach(folderSections) { section in
                                             VStack(alignment: .leading, spacing: 10) {
-                                                shootFolderHeader(section: section)
+                                                shootFolderHeader(section: section, summary: summaryByPath[section.relativePath])
 
                                                 LazyVGrid(columns: columns, spacing: 14) {
                                                     ForEach(section.items) { item in
@@ -158,8 +161,7 @@ public struct GalleryView: View {
         return sections
     }
 
-    private func shootFolderHeader(section: GalleryFolderSection) -> some View {
-        let summary = viewModel.candidateShootSummaries.first(where: { $0.relativePath == section.relativePath })
+    private func shootFolderHeader(section: GalleryFolderSection, summary: ShootFolderSummary?) -> some View {
         let zeroJPEGs = summary?.hasZeroJPEGs ?? false
         let pastelSage = Color(red: 138.0 / 255.0, green: 204.0 / 255.0, blue: 158.0 / 255.0)
 
@@ -194,8 +196,7 @@ public struct GalleryView: View {
 
             Spacer()
 
-            if viewModel.selectedFolderPaths != [section.relativePath],
-               viewModel.candidateShootSummaries.contains(where: { $0.relativePath == section.relativePath }) {
+            if viewModel.selectedFolderPaths != [section.relativePath], summary != nil {
                 Button("Focus Folder") {
                     viewModel.selectSingleFolder(relativePath: section.relativePath)
                 }
@@ -532,6 +533,7 @@ private struct GalleryTileView: View {
         .onTapGesture(count: 1) {
             onSelect()
         }
+        // V3.4-INTEGRATE: append viewModel.cacheGeneration to thumbnail task id
         .task(id: "\(item.pair.thumbnailSourceURL?.path ?? "")-\(requestPixelSize)") {
             guard let sourceURL = item.pair.thumbnailSourceURL else {
                 thumbnail = nil
@@ -541,6 +543,7 @@ private struct GalleryTileView: View {
                 thumbnail = cached
                 return
             }
+            thumbnail = nil
             let loaded = await imagePipeline.loadThumbnail(for: sourceURL, maxPixelSize: requestPixelSize)
             if !Task.isCancelled {
                 thumbnail = loaded

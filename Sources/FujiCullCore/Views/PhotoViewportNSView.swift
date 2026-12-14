@@ -64,6 +64,14 @@ public final class PhotoViewportNSView: NSView {
         case wipeDivider
     }
 
+    private enum ViewportCursorKind: Equatable {
+        case arrow
+        case openHand
+        case closedHand
+        case resizeLeftRight
+        case resizeUpDown
+    }
+
     public var onTransformChange: ((ViewportTransform) -> Void)?
     public var onWipeFractionChange: ((CGFloat) -> Void)?
     public var onFitScaleMeasured: ((CGFloat) -> Void)?
@@ -71,6 +79,11 @@ public final class PhotoViewportNSView: NSView {
     private var content: PhotoViewportContent = .single(decoded: nil)
     private var currentTransform: ViewportTransform = .fit
     private var canvasBGColor: NSColor = CullTheme.nsCanvasBackground
+    private var hasAppliedInitialState: Bool = false
+    private var lastLayoutBoundsSize: CGSize = .zero
+    private var lastLayoutBackingScale: CGFloat = 0
+    private var cachedIsPannable: Bool = false
+    private var activeCursor: ViewportCursorKind = .arrow
     private var dragMode: DragMode = .none
     private var lastReportedFitScale: CGFloat = 0
 
@@ -144,10 +157,61 @@ public final class PhotoViewportNSView: NSView {
         transform: ViewportTransform,
         backgroundColor: NSColor
     ) {
+        let currentBackingScale = max(backingScale, 1.0)
+        if hasAppliedInitialState,
+           lastLayoutBoundsSize == bounds.size,
+           (bounds.size == .zero || lastLayoutBackingScale == currentBackingScale),
+           transform == currentTransform,
+           Self.isSameColor(backgroundColor, canvasBGColor),
+           Self.isSameContent(content, self.content) {
+            return
+        }
+
+        hasAppliedInitialState = true
         self.content = content
         self.currentTransform = transform
         self.canvasBGColor = backgroundColor
+        if !isWipeMode, case .wipeDivider = dragMode {
+            dragMode = .none
+        }
         layoutImageLayers()
+    }
+
+    private static func isSameDecodedImage(_ lhs: DecodedPhotoImage?, _ rhs: DecodedPhotoImage?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return true
+        case let (l?, r?):
+            return l.image === r.image
+                && l.nativePixelSize == r.nativePixelSize
+                && l.tier == r.tier
+                && l.isLensCorrectionSupported == r.isLensCorrectionSupported
+                && l.isFallbackEmbeddedPreview == r.isFallbackEmbeddedPreview
+        default:
+            return false
+        }
+    }
+
+    private static func isSameContent(_ lhs: PhotoViewportContent, _ rhs: PhotoViewportContent) -> Bool {
+        switch (lhs, rhs) {
+        case (.single(let lDecoded), .single(let rDecoded)):
+            return isSameDecodedImage(lDecoded, rDecoded)
+        case (
+            .wipe(let lRaw, let lJPEG, let lOrientation, let lFraction),
+            .wipe(let rRaw, let rJPEG, let rOrientation, let rFraction)
+        ):
+            return lOrientation == rOrientation
+                && abs(lFraction - rFraction) <= 1e-6
+                && isSameDecodedImage(lRaw, rRaw)
+                && isSameDecodedImage(lJPEG, rJPEG)
+        default:
+            return false
+        }
+    }
+
+    private static func isSameColor(_ lhs: NSColor, _ rhs: NSColor) -> Bool {
+        if lhs === rhs { return true }
+        return lhs.isEqual(rhs)
     }
 
     public override func layout() {
@@ -155,8 +219,20 @@ public final class PhotoViewportNSView: NSView {
         layoutImageLayers()
     }
 
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil, activeCursor != .arrow {
+            setCursor(.arrow)
+        }
+    }
+
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        layoutImageLayers()
+    }
+
+    public override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
         layoutImageLayers()
     }
 
@@ -201,7 +277,13 @@ public final class PhotoViewportNSView: NSView {
         )
     }
 
+    private var isWipeMode: Bool {
+        if case .wipe = content { return true }
+        return false
+    }
+
     private func isPannable() -> Bool {
+        if currentTransform.isFitToView { return false }
         let rect = currentPrimaryImageRect()
         return rect.width > bounds.width + 1.0 || rect.height > bounds.height + 1.0
     }
@@ -216,9 +298,15 @@ public final class PhotoViewportNSView: NSView {
         layer?.backgroundColor = canvasBGColor.cgColor
 
         let viewSize = bounds.size
-        guard viewSize.width > 0, viewSize.height > 0 else { return }
+        guard viewSize.width > 0, viewSize.height > 0 else {
+            cachedIsPannable = false
+            reconcileCursorAfterLayout()
+            return
+        }
 
         let scale = max(backingScale, 1.0)
+        lastLayoutBoundsSize = viewSize
+        lastLayoutBackingScale = scale
         rawImageLayer.contentsScale = scale
         jpegImageLayer.contentsScale = scale
         dividerLineLayer.contentsScale = scale
@@ -238,6 +326,8 @@ public final class PhotoViewportNSView: NSView {
         }
 
         let primaryRect = currentPrimaryImageRect()
+        cachedIsPannable = !currentTransform.isFitToView
+            && (primaryRect.width > viewSize.width + 1.0 || primaryRect.height > viewSize.height + 1.0)
         let effectiveScale = currentTransform.effectiveScale(forFitScale: currentFitScale())
 
         switch content {
@@ -327,9 +417,40 @@ public final class PhotoViewportNSView: NSView {
                 dividerLineLayer.frame = CGRect(x: 0, y: splitY - 0.5, width: viewSize.width, height: 1.0)
             }
         }
+
+        reconcileCursorAfterLayout()
     }
 
     // MARK: - Hit Testing & Cursor Feedback
+
+    private func setCursor(_ kind: ViewportCursorKind) {
+        activeCursor = kind
+        switch kind {
+        case .arrow:
+            NSCursor.arrow.set()
+        case .openHand:
+            NSCursor.openHand.set()
+        case .closedHand:
+            NSCursor.closedHand.set()
+        case .resizeLeftRight:
+            NSCursor.resizeLeftRight.set()
+        case .resizeUpDown:
+            NSCursor.resizeUpDown.set()
+        }
+    }
+
+    private func reconcileCursorAfterLayout() {
+        guard case .none = dragMode else { return }
+        if !isWipeMode && !cachedIsPannable {
+            if activeCursor != .arrow {
+                setCursor(.arrow)
+            }
+        } else if !isWipeMode && cachedIsPannable {
+            if activeCursor == .resizeLeftRight || activeCursor == .resizeUpDown {
+                setCursor(.openHand)
+            }
+        }
+    }
 
     private func isPointNearWipeDivider(_ point: CGPoint) -> Bool {
         guard case .wipe(_, _, let orientation, let fraction) = content else { return false }
@@ -347,11 +468,11 @@ public final class PhotoViewportNSView: NSView {
     private func updateCursor(for point: CGPoint) {
         switch dragMode {
         case .pan:
-            NSCursor.closedHand.set()
+            setCursor(.closedHand)
             return
         case .wipeDivider:
             if case .wipe(_, _, let orientation, _) = content {
-                (orientation == .horizontal ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).set()
+                setCursor(orientation == .horizontal ? .resizeLeftRight : .resizeUpDown)
             }
             return
         case .none:
@@ -359,21 +480,27 @@ public final class PhotoViewportNSView: NSView {
         }
 
         if case .wipe(_, _, let orientation, _) = content, isPointNearWipeDivider(point) {
-            (orientation == .horizontal ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).set()
-        } else if isPannable() {
-            NSCursor.openHand.set()
+            setCursor(orientation == .horizontal ? .resizeLeftRight : .resizeUpDown)
+        } else if cachedIsPannable {
+            setCursor(.openHand)
         } else {
-            NSCursor.arrow.set()
+            setCursor(.arrow)
         }
     }
 
     public override func mouseMoved(with event: NSEvent) {
+        if case .none = dragMode, !isWipeMode, !cachedIsPannable {
+            if activeCursor != .arrow {
+                setCursor(.arrow)
+            }
+            return
+        }
         updateCursor(for: convert(event.locationInWindow, from: nil))
     }
 
     public override func mouseExited(with event: NSEvent) {
-        if case .none = dragMode {
-            NSCursor.arrow.set()
+        if case .none = dragMode, activeCursor != .arrow {
+            setCursor(.arrow)
         }
     }
 
@@ -410,7 +537,7 @@ public final class PhotoViewportNSView: NSView {
                 viewportSize: bounds.size
             )
             dragMode = .pan(startPoint: point, startFocal: clampedStartFocal, renderedSize: rect.size)
-            NSCursor.closedHand.set()
+            setCursor(.closedHand)
         }
     }
 

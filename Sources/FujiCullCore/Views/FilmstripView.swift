@@ -224,7 +224,7 @@ public struct FilmstripView: View {
                         proxy.scrollTo(newID, anchor: .center)
                     }
                 }
-                .onChange(of: viewModel.filteredPairs.count) { _, _ in
+                .onChange(of: visible.count) { _, _ in
                     guard let currentID = viewModel.selectedPairID else { return }
                     withAnimation(.easeOut(duration: 0.16)) {
                         proxy.scrollTo(currentID, anchor: .center)
@@ -352,6 +352,7 @@ private struct FilmstripItemView: View {
                         .stroke(isSelected ? CullTheme.primaryText.opacity(0.8) : Color.clear, lineWidth: 1.5)
                 )
         )
+        // V3.4-INTEGRATE: append viewModel.cacheGeneration to thumbnail task id
         .task(id: pair.thumbnailSourceURL) {
             guard let sourceURL = pair.thumbnailSourceURL else {
                 thumbnail = nil
@@ -361,6 +362,7 @@ private struct FilmstripItemView: View {
                 thumbnail = cached
                 return
             }
+            thumbnail = nil
             let loaded = await imagePipeline.loadThumbnail(for: sourceURL, maxPixelSize: 240)
             if !Task.isCancelled {
                 thumbnail = loaded

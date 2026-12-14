@@ -92,9 +92,10 @@ public struct TopToolbarView: View {
                                 .lineLimit(1)
                         }
                     } else if viewModel.editingRoot != nil || viewModel.currentShootFolder != nil {
+                        let currentPair = viewModel.currentPair
                         VStack(alignment: .leading, spacing: 1) {
                             let headerTitle: String = {
-                                if let pair = viewModel.currentPair, !pair.relativeFolderPath.isEmpty {
+                                if let pair = currentPair, !pair.relativeFolderPath.isEmpty {
                                     return pair.relativeFolderPath
                                 }
                                 return viewModel.activeScopeLabel
@@ -106,7 +107,7 @@ public struct TopToolbarView: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
 
-                            if let pair = viewModel.currentPair {
+                            if let pair = currentPair {
                                 let positionText: String = {
                                     if let fIdx = viewModel.currentFilteredIndex {
                                         return "\(fIdx + 1)/\(viewModel.filteredPairs.count)"
@@ -384,30 +385,32 @@ public struct TopToolbarView: View {
 
                         pendingCountsStrip
 
+                        let pendingCount = viewModel.pendingActionCount
+                        let hasPendingActions = pendingCount > 0
                         Button {
                             viewModel.openReviewAndExecute()
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "checkmark.circle")
                                     .font(.system(size: 11, weight: .semibold))
-                                Text(viewModel.pendingActionCount > 0
-                                     ? "Review (\(viewModel.pendingActionCount))"
+                                Text(hasPendingActions
+                                     ? "Review (\(pendingCount))"
                                      : "Review")
                                     .font(.system(size: 11, weight: .semibold))
                                     .lineLimit(1)
                             }
                             .fixedSize(horizontal: true, vertical: true)
-                            .foregroundStyle(viewModel.pendingActionCount > 0 ? Color.white : CullTheme.mutedText)
+                            .foregroundStyle(hasPendingActions ? Color.white : CullTheme.mutedText)
                             .padding(.horizontal, 9)
                             .frame(height: 26)
                             .background(
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(viewModel.pendingActionCount > 0
+                                    .fill(hasPendingActions
                                           ? Color(white: 0.28)
                                           : CullTheme.elevatedSurface)
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .stroke(viewModel.pendingActionCount > 0
+                                            .stroke(hasPendingActions
                                                     ? Color(white: 0.50)
                                                     : CullTheme.hairlineBorder,
                                                     lineWidth: 1)
@@ -415,7 +418,7 @@ public struct TopToolbarView: View {
                             )
                         }
                         .buttonStyle(.plain)
-                        .disabled(viewModel.pendingActionCount == 0 || (viewModel.editingRoot == nil && viewModel.currentShootFolder == nil))
+                        .disabled(!hasPendingActions || (viewModel.editingRoot == nil && viewModel.currentShootFolder == nil))
                         .help("Review & Execute every staged file operation before touching disk")
                     }
 

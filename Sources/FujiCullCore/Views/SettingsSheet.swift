@@ -7,6 +7,8 @@ public struct SettingsSheet: View {
     @ObservedObject public var viewModel: CullingViewModel
 
     @ViewState private var cacheStats = PreviewDiskCacheStats(fileCount: 0, totalBytes: 0)
+    @ViewState private var hasLoadedCacheStats = false
+    @ViewState private var cacheStatsTask: Task<Void, Never>?
     @ViewState private var justCleared = false
 
     public init(viewModel: CullingViewModel) {
@@ -53,6 +55,10 @@ public struct SettingsSheet: View {
         .preferredColorScheme(viewModel.appearanceMode.preferredColorScheme)
         .onAppear {
             refreshCacheStats()
+        }
+        .onDisappear {
+            cacheStatsTask?.cancel()
+            cacheStatsTask = nil
         }
     }
 
@@ -463,7 +469,11 @@ public struct SettingsSheet: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("\(cacheStats.formattedSize) · \(cacheStats.fileCount) cached proxy preview\(cacheStats.fileCount == 1 ? "" : "s")")
+                        Text(
+                            hasLoadedCacheStats
+                                ? "\(cacheStats.formattedSize) · \(cacheStats.fileCount) cached proxy preview\(cacheStats.fileCount == 1 ? "" : "s")"
+                                : "Calculating preview disk cache…"
+                        )
                             .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(CullTheme.primaryText)
                         Text(viewModel.imagePipeline.diskCache.cacheDirectory.path)
@@ -475,6 +485,8 @@ public struct SettingsSheet: View {
                     Spacer()
                     Button(justCleared ? "Cleared" : "Clear Cache") {
                         viewModel.clearPreviewDiskCache()
+                        cacheStats = PreviewDiskCacheStats(fileCount: 0, totalBytes: 0)
+                        hasLoadedCacheStats = true
                         refreshCacheStats()
                         justCleared = true
                     }
@@ -564,6 +576,15 @@ public struct SettingsSheet: View {
     }
 
     private func refreshCacheStats() {
-        cacheStats = viewModel.imagePipeline.diskCache.stats()
+        cacheStatsTask?.cancel()
+        let diskCache = viewModel.imagePipeline.diskCache
+        cacheStatsTask = Task {
+            let stats = await Task.detached(priority: .utility) {
+                diskCache.stats()
+            }.value
+            guard !Task.isCancelled else { return }
+            cacheStats = stats
+            hasLoadedCacheStats = true
+        }
     }
 }

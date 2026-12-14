@@ -484,7 +484,8 @@ public struct ReviewExecuteSheet: View {
         if plan.jpegsMovingToFinalCount > 0 { parts.append("\(plan.jpegsMovingToFinalCount) final") }
         if plan.totalExportsToMiscCount > 0 { parts.append("\(plan.totalExportsToMiscCount) misc") }
         if !plan.keepBothPairIDs.isEmpty { parts.append("\(plan.keepBothPairIDs.count) both") }
-        if plan.rawsStayingCount > 0 && plan.keepBothPairIDs.isEmpty { parts.append("\(plan.rawsStayingCount) raw") }
+        let rawOnlyCount = max(0, plan.rawsStayingCount - plan.keepBothPairIDs.count)
+        if rawOnlyCount > 0 { parts.append("\(rawOnlyCount) raw") }
         if plan.totalFilesMovingToTrashCount > 0 { parts.append("\(plan.totalFilesMovingToTrashCount) trash") }
         return parts.joined(separator: " · ")
     }

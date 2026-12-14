@@ -589,6 +589,7 @@ private struct SplitDividerHandle: View {
     @Binding var ratio: CGFloat
 
     @ViewState private var isHovering = false
+    @ViewState private var didPushCursor = false
     @ViewState private var dragStartRatio: CGFloat?
 
     var body: some View {
@@ -613,10 +614,29 @@ private struct SplitDividerHandle: View {
         .onHover { hovering in
             isHovering = hovering
             if hovering {
-                (orientation == .horizontal ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push()
+                if !didPushCursor {
+                    (orientation == .horizontal ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push()
+                    didPushCursor = true
+                }
             } else {
-                NSCursor.pop()
+                if didPushCursor {
+                    NSCursor.pop()
+                    didPushCursor = false
+                }
             }
+        }
+        .onChange(of: orientation) { _, newOrientation in
+            if didPushCursor {
+                NSCursor.pop()
+                (newOrientation == .horizontal ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push()
+            }
+        }
+        .onDisappear {
+            if didPushCursor {
+                NSCursor.pop()
+                didPushCursor = false
+            }
+            isHovering = false
         }
         .onTapGesture(count: 2) {
             ratio = 0.5
