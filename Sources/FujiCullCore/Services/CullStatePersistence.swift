@@ -113,6 +113,36 @@ public struct CullStatePersistence: Sendable {
         return LoadedCullState(decisions: sanitizedDecisions, confirmedKeepBoth: sanitizedConfirmed)
     }
 
+    /// Loads `.cull_state.json`, prunes any stale keys referencing files deleted externally on disk,
+    /// and atomically rewrites (or removes if empty) `.cull_state.json` when stale entries were dropped.
+    public func loadAndPruneState(from shootFolder: URL, validPairs: [PhotoPair]) -> LoadedCullState {
+        let url = stateFileURL(for: shootFolder)
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url) else {
+            return LoadedCullState(decisions: [:], confirmedKeepBoth: [])
+        }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let document = try? decoder.decode(CullStateDocument.self, from: data) else {
+            return LoadedCullState(decisions: [:], confirmedKeepBoth: [])
+        }
+
+        let loaded = loadState(from: shootFolder, validPairs: validPairs)
+        let originalDecisionCount = document.decisions.count
+        let originalConfirmedCount = document.confirmedKeepBoth.count
+
+        if loaded.decisions.count != originalDecisionCount
+            || loaded.confirmedKeepBoth.count != originalConfirmedCount {
+            try? save(
+                decisions: loaded.decisions,
+                confirmedKeepBoth: loaded.confirmedKeepBoth,
+                in: shootFolder
+            )
+        }
+        return loaded
+    }
+
     /// Legacy convenience wrapper returning only pending staged flags.
     public func load(from shootFolder: URL, validPairs: [PhotoPair]) -> [String: CullFlag] {
         loadState(from: shootFolder, validPairs: validPairs).decisions

@@ -1,8 +1,8 @@
 import CryptoKit
 import Foundation
 
-/// Safe **copy-only** SD card importer using the visible `EDITING/jpegs/` mirrored architecture
-/// and chronological auto-renaming.
+/// Safe **copy-only** SD card importer using the visible `EDITING/jpegs/` mirrored architecture,
+/// chronological auto-renaming, and overlapping-date merge support.
 ///
 /// Guarantees:
 /// - Strict image-only extension allowlist (`raf`, `cr2`, `cr3`, `arw`, `nef`, `dng`, `jpg`, `jpeg`)
@@ -10,236 +10,448 @@ import Foundation
 /// - NEVER moves, trashes, or deletes any file on the SD card / source volume (`copyItem` only).
 /// - Copies RAWs into `EDITING/<folderName>/` and JPEGs into `EDITING/jpegs/<folderName>/`.
 /// - Always creates the anchor folder `EDITING/<folderName>/` even for JPEG-only shoots.
-/// - Sorts items chronologically within each group and assigns identical sequence numbers to RAW+JPEG pairs,
-///   continuing from `maxExisting + 1` when appending to existing folders.
+/// - Supports merging overlapping import groups into existing shoot folders (inheriting custom descriptions,
+///   extending compact date ranges across `EDITING/`, `EDITING/jpegs/`, and `FINAL/`, skipping exact duplicates,
+///   and continuing chronological numbering from `maxExisting + 1`).
 public struct SDCardImportEngine: Sendable {
     public init() {}
 
     public func executeCopyImport(
         groups: [ImportGroupSection],
         editingRoot: URL,
+        finalRoot: URL? = nil,
         renameMode: ImportRenameMode = .numberFirst,
         zeroPadNumbers: Bool = false,
         appendSuffixOnDifferentConflict: Bool = false,
+        overlapResolutions: [UUID: ImportOverlapChoice] = [:],
         onProgress: @escaping @Sendable (ImportCopyProgress) -> Void
     ) async -> ImportExecutionResult {
-        await Task.detached(priority: .userInitiated) { () -> ImportExecutionResult in
-            let fm = FileManager.default
-            let canonicalEditing = PathMirrorService.canonicalDirectoryURL(editingRoot)
-            let mirroredJPEGsRoot = PathMirrorService.mirroredJPEGsRoot(for: canonicalEditing)
-
-            // Count ONLY strictly allowlisted image files across all groups
-            let totalFiles = groups.reduce(0) { acc, group in
-                acc + group.items.reduce(0) { inner, item in
-                    inner + item.allSourceURLs.filter { SupportedMediaExtensions.isAllowedImageURL($0) }.count
+        await withCheckedContinuation { continuation in
+            BatchExecutionEngine.fileOperationsQueue.async {
+                let result = autoreleasepool {
+                    Self.executeCopyImportSync(
+                        groups: groups,
+                        editingRoot: editingRoot,
+                        finalRoot: finalRoot,
+                        renameMode: renameMode,
+                        zeroPadNumbers: zeroPadNumbers,
+                        appendSuffixOnDifferentConflict: appendSuffixOnDifferentConflict,
+                        overlapResolutions: overlapResolutions,
+                        onProgress: onProgress
+                    )
                 }
+                continuation.resume(returning: result)
+            }
+        }
+    }
+
+    private static func executeCopyImportSync(
+        groups: [ImportGroupSection],
+        editingRoot: URL,
+        finalRoot: URL?,
+        renameMode: ImportRenameMode,
+        zeroPadNumbers: Bool,
+        appendSuffixOnDifferentConflict: Bool,
+        overlapResolutions: [UUID: ImportOverlapChoice],
+        onProgress: @escaping @Sendable (ImportCopyProgress) -> Void
+    ) -> ImportExecutionResult {
+        let fm = FileManager.default
+        let canonicalEditing = PathMirrorService.canonicalDirectoryURL(editingRoot)
+        let mirroredJPEGsRoot = PathMirrorService.mirroredJPEGsRoot(for: canonicalEditing)
+
+        // Count ONLY strictly allowlisted image files across all groups
+        let totalFiles = groups.reduce(0) { acc, group in
+            acc + group.items.reduce(0) { inner, item in
+                inner + item.allSourceURLs.filter { SupportedMediaExtensions.isAllowedImageURL($0) }.count
+            }
+        }
+
+        var completedFiles = 0
+        var totalCopied = 0
+        var totalSkippedIdentical = 0
+        var totalSkippedConflict = 0
+        var folderSummaries: [ImportedFolderSummary] = []
+        var failures: [ImportCopyFailure] = []
+
+        // If two groups merge into the same existing folder and the first group extends its date-range folder name,
+        // track the redirected folder URL so the second group targets the already-renamed folder cleanly.
+        var redirectedFolderURLs: [URL: URL] = [:]
+
+        for group in groups {
+            let choice = overlapResolutions[group.id]
+            let rawDestDir: URL
+            let jpegDestDir: URL
+            let folderDisplayName: String
+            let namingFolderLabel: String
+
+            switch choice {
+            case .mergeIntoExisting(let originalTarget):
+                let canonicalTarget = redirectedFolderURLs[PathMirrorService.canonicalDirectoryURL(originalTarget)]
+                    ?? PathMirrorService.canonicalDirectoryURL(originalTarget)
+
+                let resolvedMerged = resolveAndExtendMergedTarget(
+                    existingFolder: canonicalTarget,
+                    incomingGroup: group,
+                    editingRoot: canonicalEditing,
+                    finalRoot: finalRoot,
+                    fm: fm
+                )
+                if resolvedMerged.url != canonicalTarget {
+                    redirectedFolderURLs[PathMirrorService.canonicalDirectoryURL(originalTarget)] = resolvedMerged.url
+                    redirectedFolderURLs[canonicalTarget] = resolvedMerged.url
+                }
+                rawDestDir = resolvedMerged.url
+                folderDisplayName = resolvedMerged.relativePath
+                namingFolderLabel = PathMirrorService.strippingPassSuffix(fromFolderName: rawDestDir.lastPathComponent)
+                jpegDestDir = (try? PathMirrorService.mirroredJPEGsDirectory(
+                    editingRoot: canonicalEditing,
+                    shootFolder: rawDestDir
+                )) ?? mirroredJPEGsRoot.appendingPathComponent(folderDisplayName, isDirectory: true)
+
+            case .createSeparateFolder:
+                let uniqueName = uniqueSeparateFolderName(
+                    baseName: group.computedFolderName,
+                    in: canonicalEditing,
+                    fm: fm
+                )
+                rawDestDir = canonicalEditing.appendingPathComponent(uniqueName, isDirectory: true)
+                jpegDestDir = mirroredJPEGsRoot.appendingPathComponent(uniqueName, isDirectory: true)
+                folderDisplayName = uniqueName
+                namingFolderLabel = uniqueName
+
+            case nil:
+                let folderName = group.computedFolderName
+                rawDestDir = canonicalEditing.appendingPathComponent(folderName, isDirectory: true)
+                jpegDestDir = mirroredJPEGsRoot.appendingPathComponent(folderName, isDirectory: true)
+                folderDisplayName = folderName
+                namingFolderLabel = PathMirrorService.strippingPassSuffix(fromFolderName: folderName)
             }
 
-            var completedFiles = 0
-            var totalCopied = 0
-            var totalSkippedIdentical = 0
-            var totalSkippedConflict = 0
-            var folderSummaries: [ImportedFolderSummary] = []
-            var failures: [ImportCopyFailure] = []
+            var groupCopied = 0
+            var groupSkippedIdentical = 0
 
-            for group in groups {
-                let folderName = group.computedFolderName
-                let rawDestDir = canonicalEditing.appendingPathComponent(folderName, isDirectory: true)
-                let jpegDestDir = mirroredJPEGsRoot.appendingPathComponent(folderName, isDirectory: true)
-                var groupCopied = 0
-                var groupSkippedIdentical = 0
+            // Always create the anchor shoot folder inside EDITING/ (even for JPEG-only shoots!)
+            do {
+                if !fm.fileExists(atPath: rawDestDir.path) {
+                    try fm.createDirectory(at: rawDestDir, withIntermediateDirectories: true)
+                }
+            } catch {
+                failures.append(
+                    ImportCopyFailure(
+                        fileName: folderDisplayName,
+                        message: "Could not create destination folder: \(error.localizedDescription)"
+                    )
+                )
+                completedFiles += group.items.reduce(0) { $0 + $1.allSourceURLs.filter { SupportedMediaExtensions.isAllowedImageURL($0) }.count }
+                continue
+            }
 
-                // Always create the anchor shoot folder inside EDITING/ (even for JPEG-only shoots!)
+            // Chronological sort within the group (EXIF timestamp ascending, natural filename tie-breaker)
+            let sortedItems = ImportNamingEngine.sortChronologically(group.items)
+
+            // Check if this group contains any allowlisted JPEGs before creating EDITING/jpegs/<folderName>/
+            let hasAnyJPEG = sortedItems.contains { item in
+                if let j = item.jpegURL { return SupportedMediaExtensions.isAllowedImageURL(j) }
+                return false
+            }
+            if hasAnyJPEG && !fm.fileExists(atPath: jpegDestDir.path) {
                 do {
-                    if !fm.fileExists(atPath: rawDestDir.path) {
-                        try fm.createDirectory(at: rawDestDir, withIntermediateDirectories: true)
-                    }
+                    try fm.createDirectory(at: jpegDestDir, withIntermediateDirectories: true)
                 } catch {
                     failures.append(
                         ImportCopyFailure(
-                            fileName: folderName,
-                            message: "Could not create destination folder: \(error.localizedDescription)"
+                            fileName: "jpegs/\(folderDisplayName)",
+                            message: "Could not create mirrored JPEG folder: \(error.localizedDescription)"
                         )
                     )
-                    completedFiles += group.items.reduce(0) { $0 + $1.allSourceURLs.filter { SupportedMediaExtensions.isAllowedImageURL($0) }.count }
+                    completedFiles += sortedItems.reduce(0) { $0 + $1.allSourceURLs.filter { SupportedMediaExtensions.isAllowedImageURL($0) }.count }
                     continue
-                }
-
-                // Chronological sort within the group (EXIF timestamp ascending, natural filename tie-breaker)
-                let sortedItems = ImportNamingEngine.sortChronologically(group.items)
-
-                // Check if this group contains any allowlisted JPEGs before creating EDITING/jpegs/<folderName>/
-                let hasAnyJPEG = sortedItems.contains { item in
-                    if let j = item.jpegURL { return SupportedMediaExtensions.isAllowedImageURL(j) }
-                    return false
-                }
-                if hasAnyJPEG && !fm.fileExists(atPath: jpegDestDir.path) {
-                    do {
-                        try fm.createDirectory(at: jpegDestDir, withIntermediateDirectories: true)
-                    } catch {
-                        failures.append(
-                            ImportCopyFailure(
-                                fileName: "jpegs/\(folderName)",
-                                message: "Could not create mirrored JPEG folder: \(error.localizedDescription)"
-                            )
-                        )
-                        completedFiles += sortedItems.reduce(0) { $0 + $1.allSourceURLs.filter { SupportedMediaExtensions.isAllowedImageURL($0) }.count }
-                        continue
-                    }
-                }
-
-                // Index existing files in rawDestDir and jpegDestDir by byte size for O(1) identical-file detection
-                var existingRAWsBySize = Self.indexFilesBySize(in: rawDestDir)
-                var existingJPEGsBySize = Self.indexFilesBySize(in: jpegDestDir)
-
-                // Determine starting sequence number when appending to an existing folder
-                let highestExisting = ImportNamingEngine.highestExistingSequenceNumber(
-                    folderName: folderName,
-                    rawDirectory: rawDestDir,
-                    jpegDirectory: jpegDestDir
-                )
-                var nextSequence = highestExisting + 1
-                let maxPossibleSequence = highestExisting + sortedItems.count
-
-                for item in sortedItems {
-                    // Enforce strict allowlist on both RAW and JPEG URLs at the copy stage
-                    let validRAW = item.rawURL.flatMap { SupportedMediaExtensions.isAllowedImageURL($0) && SupportedMediaExtensions.isRAW($0.pathExtension) ? $0 : nil }
-                    let validJPEG = item.jpegURL.flatMap { SupportedMediaExtensions.isAllowedImageURL($0) && SupportedMediaExtensions.isJPEG($0.pathExtension) ? $0 : nil }
-                    guard validRAW != nil || validJPEG != nil else { continue }
-
-                    // When renaming is enabled, skip pairs whose files already exist identically in destination
-                    // BEFORE consuming a new sequence number so re-importing never duplicates or creates sequence gaps.
-                    let rawAlreadyPresent = validRAW.map { Self.findIdenticalFile(to: $0, in: existingRAWsBySize) != nil } ?? true
-                    let jpegAlreadyPresent = validJPEG.map { Self.findIdenticalFile(to: $0, in: existingJPEGsBySize) != nil } ?? true
-                    if renameMode != .keepOriginal && rawAlreadyPresent && jpegAlreadyPresent {
-                        let pairCount = (validRAW != nil ? 1 : 0) + (validJPEG != nil ? 1 : 0)
-                        totalSkippedIdentical += pairCount
-                        groupSkippedIdentical += pairCount
-                        completedFiles += pairCount
-                        continue
-                    }
-
-                    // Assign ONE shared base filename for the entire pair so RAW + JPEG pairing stays 100% intact
-                    let assignedBaseName: String
-                    if renameMode == .keepOriginal {
-                        assignedBaseName = item.baseName
-                    } else {
-                        assignedBaseName = ImportNamingEngine.formattedBaseName(
-                            sequenceNumber: nextSequence,
-                            maxSequenceInFolder: maxPossibleSequence,
-                            folderName: folderName,
-                            originalBaseName: item.baseName,
-                            mode: renameMode,
-                            zeroPad: zeroPadNumbers
-                        )
-                        nextSequence += 1
-                    }
-
-                    let pairTasks: [(sourceURL: URL, destDir: URL, isRAW: Bool)] = [
-                        validRAW.map { ($0, rawDestDir, true) },
-                        validJPEG.map { ($0, jpegDestDir, false) }
-                    ].compactMap { $0 }
-
-                    for task in pairTasks {
-                        let sourceURL = task.sourceURL
-                        // Belt-and-suspenders allowlist guard right before copy
-                        guard SupportedMediaExtensions.isAllowedImageURL(sourceURL) else {
-                            continue
-                        }
-
-                        onProgress(
-                            ImportCopyProgress(
-                                completedFiles: completedFiles,
-                                totalFiles: totalFiles,
-                                currentFileName: sourceURL.lastPathComponent,
-                                currentDestinationFolderName: folderName
-                            )
-                        )
-
-                        let ext = sourceURL.pathExtension
-                        let targetFileName = ext.isEmpty ? assignedBaseName : "\(assignedBaseName).\(ext)"
-                        var targetURL = task.destDir.appendingPathComponent(targetFileName)
-
-                        if fm.fileExists(atPath: targetURL.path) {
-                            if Self.filesAreIdentical(sourceURL, targetURL) {
-                                totalSkippedIdentical += 1
-                                groupSkippedIdentical += 1
-                                completedFiles += 1
-                                continue
-                            } else if appendSuffixOnDifferentConflict {
-                                targetURL = BatchExecutionEngine.uniqueDestinationURL(
-                                    for: targetURL,
-                                    avoidingLowercasedPaths: []
-                                )
-                            } else {
-                                totalSkippedConflict += 1
-                                failures.append(
-                                    ImportCopyFailure(
-                                        fileName: targetFileName,
-                                        message: "A different file named \"\(targetFileName)\" already exists in \(folderName) — skipped to prevent overwrite."
-                                    )
-                                )
-                                completedFiles += 1
-                                continue
-                            }
-                        }
-
-                        do {
-                            // Strictly COPY-ONLY: never move or delete any file on the source SD card!
-                            try fm.copyItem(at: sourceURL, to: targetURL)
-                            totalCopied += 1
-                            groupCopied += 1
-                            let copiedSize = Int64((try? targetURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1)
-                            if copiedSize >= 0 {
-                                if task.isRAW {
-                                    existingRAWsBySize[copiedSize, default: []].append(targetURL)
-                                } else {
-                                    existingJPEGsBySize[copiedSize, default: []].append(targetURL)
-                                }
-                            }
-                        } catch {
-                            failures.append(
-                                ImportCopyFailure(
-                                    fileName: sourceURL.lastPathComponent,
-                                    message: error.localizedDescription
-                                )
-                            )
-                        }
-
-                        completedFiles += 1
-                    }
-                }
-
-                if groupCopied > 0 || groupSkippedIdentical > 0 {
-                    folderSummaries.append(
-                        ImportedFolderSummary(
-                            folderName: folderName,
-                            folderURL: rawDestDir,
-                            copiedFilesCount: groupCopied,
-                            skippedIdenticalCount: groupSkippedIdentical
-                        )
-                    )
                 }
             }
 
-            onProgress(
-                ImportCopyProgress(
-                    completedFiles: totalFiles,
-                    totalFiles: totalFiles,
-                    currentFileName: "Import complete",
-                    currentDestinationFolderName: ""
-                )
-            )
+            // Index existing files in rawDestDir and jpegDestDir by byte size for O(1) identical-file detection
+            var existingRAWsBySize = Self.indexFilesBySize(in: rawDestDir)
+            var existingJPEGsBySize = Self.indexFilesBySize(in: jpegDestDir)
 
-            return ImportExecutionResult(
-                copiedFilesCount: totalCopied,
-                skippedIdenticalCount: totalSkippedIdentical,
-                skippedConflictCount: totalSkippedConflict,
-                importedFolders: folderSummaries,
-                failures: failures
+            // Determine starting sequence number when appending/merging into an existing folder
+            let highestExisting = ImportNamingEngine.highestExistingSequenceNumber(
+                folderName: namingFolderLabel,
+                rawDirectory: rawDestDir,
+                jpegDirectory: jpegDestDir
             )
-        }.value
+            var nextSequence = highestExisting + 1
+            let maxPossibleSequence = highestExisting + sortedItems.count
+
+            for item in sortedItems {
+                // Enforce strict allowlist on both RAW and JPEG URLs at the copy stage
+                let validRAW = item.rawURL.flatMap { SupportedMediaExtensions.isAllowedImageURL($0) && SupportedMediaExtensions.isRAW($0.pathExtension) ? $0 : nil }
+                let validJPEG = item.jpegURL.flatMap { SupportedMediaExtensions.isAllowedImageURL($0) && SupportedMediaExtensions.isJPEG($0.pathExtension) ? $0 : nil }
+                guard validRAW != nil || validJPEG != nil else { continue }
+
+                // Skip exact duplicates already present in destination (size + streaming SHA-256 match)
+                // BEFORE consuming a new sequence number so merging/re-importing never duplicates or creates gaps.
+                let rawAlreadyPresent = validRAW.map { Self.findIdenticalFile(to: $0, in: existingRAWsBySize) != nil } ?? true
+                let jpegAlreadyPresent = validJPEG.map { Self.findIdenticalFile(to: $0, in: existingJPEGsBySize) != nil } ?? true
+                if rawAlreadyPresent && jpegAlreadyPresent {
+                    let pairCount = (validRAW != nil ? 1 : 0) + (validJPEG != nil ? 1 : 0)
+                    totalSkippedIdentical += pairCount
+                    groupSkippedIdentical += pairCount
+                    completedFiles += pairCount
+                    continue
+                }
+
+                // Assign ONE shared base filename for the entire pair so RAW + JPEG pairing stays 100% intact
+                let assignedBaseName: String
+                if renameMode == .keepOriginal {
+                    assignedBaseName = item.baseName
+                } else {
+                    assignedBaseName = ImportNamingEngine.formattedBaseName(
+                        sequenceNumber: nextSequence,
+                        maxSequenceInFolder: maxPossibleSequence,
+                        folderName: namingFolderLabel,
+                        originalBaseName: item.baseName,
+                        mode: renameMode,
+                        zeroPad: zeroPadNumbers
+                    )
+                    nextSequence += 1
+                }
+
+                let pairTasks: [(sourceURL: URL, destDir: URL, isRAW: Bool)] = [
+                    validRAW.map { ($0, rawDestDir, true) },
+                    validJPEG.map { ($0, jpegDestDir, false) }
+                ].compactMap { $0 }
+
+                for task in pairTasks {
+                    let sourceURL = task.sourceURL
+                    // Belt-and-suspenders allowlist guard right before copy
+                    guard SupportedMediaExtensions.isAllowedImageURL(sourceURL) else {
+                        continue
+                    }
+
+                    onProgress(
+                        ImportCopyProgress(
+                            completedFiles: completedFiles,
+                            totalFiles: totalFiles,
+                            currentFileName: sourceURL.lastPathComponent,
+                            currentDestinationFolderName: folderDisplayName
+                        )
+                    )
+
+                    let ext = sourceURL.pathExtension
+                    let targetFileName = ext.isEmpty ? assignedBaseName : "\(assignedBaseName).\(ext)"
+                    var targetURL = task.destDir.appendingPathComponent(targetFileName)
+
+                    if fm.fileExists(atPath: targetURL.path) {
+                        if Self.filesAreIdentical(sourceURL, targetURL) {
+                            totalSkippedIdentical += 1
+                            groupSkippedIdentical += 1
+                            completedFiles += 1
+                            continue
+                        } else if appendSuffixOnDifferentConflict {
+                            targetURL = BatchExecutionEngine.uniqueDestinationURL(
+                                for: targetURL,
+                                avoidingLowercasedPaths: []
+                            )
+                        } else {
+                            totalSkippedConflict += 1
+                            failures.append(
+                                ImportCopyFailure(
+                                    fileName: targetFileName,
+                                    message: "A different file named \"\(targetFileName)\" already exists in \(folderDisplayName) — skipped to prevent overwrite."
+                                )
+                            )
+                            completedFiles += 1
+                            continue
+                        }
+                    }
+
+                    do {
+                        // Strictly COPY-ONLY: never move or delete any file on the source SD card!
+                        try fm.copyItem(at: sourceURL, to: targetURL)
+                        totalCopied += 1
+                        groupCopied += 1
+                        let copiedSize = Int64((try? targetURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1)
+                        if copiedSize >= 0 {
+                            if task.isRAW {
+                                existingRAWsBySize[copiedSize, default: []].append(targetURL)
+                            } else {
+                                existingJPEGsBySize[copiedSize, default: []].append(targetURL)
+                            }
+                        }
+                    } catch {
+                        failures.append(
+                            ImportCopyFailure(
+                                fileName: sourceURL.lastPathComponent,
+                                message: error.localizedDescription
+                            )
+                        )
+                    }
+
+                    completedFiles += 1
+                }
+            }
+
+            if groupCopied > 0 || groupSkippedIdentical > 0 {
+                folderSummaries.append(
+                    ImportedFolderSummary(
+                        folderName: folderDisplayName,
+                        folderURL: rawDestDir,
+                        copiedFilesCount: groupCopied,
+                        skippedIdenticalCount: groupSkippedIdentical
+                    )
+                )
+            }
+        }
+
+        onProgress(
+            ImportCopyProgress(
+                completedFiles: totalFiles,
+                totalFiles: totalFiles,
+                currentFileName: "Import complete",
+                currentDestinationFolderName: ""
+            )
+        )
+
+        return ImportExecutionResult(
+            copiedFilesCount: totalCopied,
+            skippedIdenticalCount: totalSkippedIdentical,
+            skippedConflictCount: totalSkippedConflict,
+            importedFolders: folderSummaries,
+            failures: failures
+        )
     }
+
+    // MARK: - Overlap Merge Helpers
+
+    /// When merging an incoming import group into an existing folder, checks if the incoming group's dates
+    /// extend earlier or later than the existing folder's parsed date range. If so, updates the folder name's
+    /// compact date range cleanly across `EDITING/`, `EDITING/jpegs/`, and `FINAL/` while preserving its custom description.
+    private static func resolveAndExtendMergedTarget(
+        existingFolder: URL,
+        incomingGroup: ImportGroupSection,
+        editingRoot: URL,
+        finalRoot: URL?,
+        fm: FileManager
+    ) -> (url: URL, relativePath: String) {
+        let canonicalExisting = PathMirrorService.canonicalDirectoryURL(existingFolder)
+        let currentRel = PathMirrorService.relativePath(from: editingRoot, to: canonicalExisting)
+            ?? canonicalExisting.lastPathComponent
+
+        guard let parsed = ShootDateRangeFormatter.parse(folderName: canonicalExisting.lastPathComponent) else {
+            return (canonicalExisting, currentRel)
+        }
+
+        let incomingStart = incomingGroup.startDayKey.isEmpty
+            ? (ShootDateRangeFormatter.parse(folderName: incomingGroup.dateRangeLabel)?.startDayKey ?? parsed.startDayKey)
+            : incomingGroup.startDayKey
+        let incomingEnd = incomingGroup.endDayKey.isEmpty
+            ? (ShootDateRangeFormatter.parse(folderName: incomingGroup.dateRangeLabel)?.endDayKey ?? parsed.endDayKey)
+            : incomingGroup.endDayKey
+
+        let newStart = min(parsed.startDayKey, incomingStart)
+        let newEnd = max(parsed.endDayKey, incomingEnd)
+
+        guard newStart != parsed.startDayKey || newEnd != parsed.endDayKey else {
+            return (canonicalExisting, currentRel)
+        }
+
+        let extendedLeafName = ShootDateRangeFormatter.buildFolderName(
+            startDayKey: newStart,
+            endDayKey: newEnd,
+            customDescription: parsed.customDescription,
+            passCount: parsed.passCount
+        )
+        let extendedEditingURL = PathMirrorService.canonicalDirectoryURL(
+            canonicalExisting.deletingLastPathComponent().appendingPathComponent(extendedLeafName, isDirectory: true)
+        )
+
+        guard extendedEditingURL.path != canonicalExisting.path,
+              !fm.fileExists(atPath: extendedEditingURL.path) else {
+            return (canonicalExisting, currentRel)
+        }
+
+        // Pre-check mirrored EDITING/jpegs/ & FINAL/ targets so we never leave trees out of sync
+        let oldJPEG = PathMirrorService.resolveExistingMirroredJPEGsDirectory(
+            editingRoot: editingRoot,
+            shootFolder: canonicalExisting
+        )
+        let newJPEG = try? PathMirrorService.mirroredJPEGsDirectory(
+            editingRoot: editingRoot,
+            shootFolder: extendedEditingURL
+        )
+        if let oldJPEG, let newJPEG, oldJPEG.path != newJPEG.path, fm.fileExists(atPath: newJPEG.path) {
+            return (canonicalExisting, currentRel)
+        }
+
+        let oldFinal: URL? = finalRoot.flatMap { fRoot in
+            guard let dir = try? PathMirrorService.mirroredFinalDirectory(
+                editingRoot: editingRoot,
+                finalRoot: fRoot,
+                shootFolder: canonicalExisting
+            ), fm.fileExists(atPath: dir.path) else {
+                return nil
+            }
+            return dir
+        }
+        let newFinal: URL? = finalRoot.flatMap { fRoot in
+            try? PathMirrorService.mirroredFinalDirectory(
+                editingRoot: editingRoot,
+                finalRoot: fRoot,
+                shootFolder: extendedEditingURL
+            )
+        }
+        if let oldFinal, let newFinal, oldFinal.path != newFinal.path, fm.fileExists(atPath: newFinal.path) {
+            return (canonicalExisting, currentRel)
+        }
+
+        do {
+            try fm.moveItem(at: canonicalExisting, to: extendedEditingURL)
+
+            if let oldJPEG, let newJPEG, oldJPEG.path != newJPEG.path {
+                let parent = newJPEG.deletingLastPathComponent()
+                if !fm.fileExists(atPath: parent.path) {
+                    try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                }
+                try? fm.moveItem(at: oldJPEG, to: newJPEG)
+            }
+
+            if let oldFinal, let newFinal, oldFinal.path != newFinal.path {
+                let parent = newFinal.deletingLastPathComponent()
+                if !fm.fileExists(atPath: parent.path) {
+                    try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                }
+                try? fm.moveItem(at: oldFinal, to: newFinal)
+            }
+
+            let newRel = PathMirrorService.relativePath(from: editingRoot, to: extendedEditingURL) ?? extendedLeafName
+            return (extendedEditingURL, newRel)
+        } catch {
+            return (canonicalExisting, currentRel)
+        }
+    }
+
+    private static func uniqueSeparateFolderName(
+        baseName: String,
+        in directory: URL,
+        fm: FileManager
+    ) -> String {
+        let initial = directory.appendingPathComponent(baseName, isDirectory: true)
+        if !fm.fileExists(atPath: initial.path) {
+            return baseName
+        }
+        var counter = 2
+        while counter < 10_000 {
+            let candidate = "\(baseName) (\(counter))"
+            let url = directory.appendingPathComponent(candidate, isDirectory: true)
+            if !fm.fileExists(atPath: url.path) {
+                return candidate
+            }
+            counter += 1
+        }
+        return "\(baseName) (\(UUID().uuidString.prefix(6)))"
+    }
+
+    // MARK: - Duplicate Detection (O(1) Size Index + Streaming SHA-256)
 
     private static func indexFilesBySize(in directory: URL) -> [Int64: [URL]] {
         let fm = FileManager.default

@@ -2,8 +2,21 @@
 
 Native macOS 14+ photo culling, Final Photo Library browser, and SD-card importing application built in Swift and SwiftUI (Swift Package Manager, zero third-party dependencies) for comparing and sorting Fujifilm RAW+JPEG pairs prior to editing in Lightroom Classic.
 
-## Key Features (V3.2)
+## Key Features (V3.3)
 
+- **Rock-Solid Bounded RAW Decoding & Isolated Review & Execute**:
+  - Dedicated bounded GCD decode worker pool (capped at 2 concurrent RAW decodes with isolated per-worker Metal `CIContext` instances, strict `autoreleasepool` scoping, immediate task cancellation, and 12-second per-image timeout with embedded-preview fallback and Retry Decode button).
+  - Triggering **Review & Execute** immediately pauses and cancels all background RAW decodes, prefetches, thumbnails, and preview builds, executing file operations on a dedicated background file-ops queue while `.cull_state.json` writes atomically.
+- **Post-Import Shoot Folder Rename & Merge**:
+  - Right-click context menu (`Rename / Edit Description…`) and hover-revealed edit button on every Editing sidebar folder row, plus multi-select (`⌘`-click) **Merge Selected Folders…** across `EDITING/`, `EDITING/jpegs/`, `FINAL/` (including `misc/`), matched filenames, and remapped `.cull_state.json` manifests.
+- **Compact Multi-Day Date Ranges & Overlapping Date Import Merge**:
+  - Shared compact date-range formatting & parsing everywhere (`2026-10-01`, `2026-10-07 to 08`, `2026-11-29 to 12-01`, `2026-12-30 to 2027-01-02`).
+  - Automatic **Overlapping Dates Detected** confirmation sheet on SD card import (defaulting to **Merge into existing folder**, extending compact date ranges across `EDITING/`, `EDITING/jpegs/`, and `FINAL/`, skipping exact duplicates, and continuing chronological numbering from `max + 1`).
+- **Full Workspace & Library Resync (`⌘R`), Focus Fixes & Filtered Auto-Advance**:
+  - `⌘R` (and toolbar Refresh button) rescans `EDITING/`, `EDITING/jpegs/`, and `FINAL/` off the main thread, prunes stale `.cull_state.json` keys, and selectively invalidates only changed cache entries (or refreshes mounted SD cards when the Importer window is focused).
+  - Persistent group UUIDs keep Importer description fields rock-solid; Editing sidebar search drops focus cleanly on `Return`, `Esc`, `×`, or clicking outside without closing the sidebar; filtered Auto-Advance operates strictly on `filteredPairs` without skipping or stalling.
+- **Fluid Custom Calendar & Plain Backspace-Editable Date Inputs**:
+  - Replaces native macOS `DatePicker`s in Library & Importer with a shared spacious custom calendar (quick month/year navigation, animated month transitions, photo-day dots, continuous range band) and plain Backspace-editable `DD/MM/YYYY` / `D/M/YYYY` / `YYYY-MM-DD` fields.
 - **Unified `EDITING/` Root Workspace & Multi-Folder Culling**:
   - Automatically loads your entire configured `EDITING/` root on launch (excluding `EDITING/jpegs/`), pairing RAWs with `EDITING/jpegs/<relativePath>/` (and legacy JPEGs) using natural Finder sorting (`localizedStandardCompare`).
   - **Collapsible Shoot Folder Sidebar** with **All Editing Folders** at the top, exact RAW & JPEG counts per shoot, pastel sage green tint for 0-JPEG shoots, and click / `⌘`-click multi-folder selection.
@@ -51,7 +64,8 @@ swift run -c release
 | --- | --- |
 | `F` | **Maximize Viewer in App** (hides toolbar, inspector & filmstrip in Cull & Library) |
 | `⇧F` / `⌃⌘F` | **Full Screen on Mac** (native macOS edge-to-edge full screen in Cull & Library) |
-| `Esc` | Exit Full Screen / Maximize View, or close Library Lightbox |
+| `Esc` | Exit Search Focus / Full Screen / Maximize View, or close Library Lightbox |
+| `⌘R` | **Refresh / Resync** `EDITING/`, `EDITING/jpegs/`, and `FINAL/` (or refresh SD cards when Importer is focused) |
 | `B` | Toggle **Bottom Filmstrip** (Cull & Library views) |
 | `⌘L` | Switch between **Culling Workspace** & **Final Photo Library** |
 | `←` / `→` | Previous / Next shot (`↑`/`↓` in Gallery View, `←`/`→` in Library Lightbox) |

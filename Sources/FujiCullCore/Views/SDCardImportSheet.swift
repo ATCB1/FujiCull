@@ -15,6 +15,7 @@ public struct SDCardImportSheet: View {
     @StateObject private var importVM: SDCardImportViewModel
 
     public let liveEditingRoot: URL?
+    public let liveFinalRoot: URL?
     public let liveRenameMode: ImportRenameMode
     public let liveZeroPadNumbers: Bool
     public let appearanceMode: AppAppearanceMode
@@ -22,17 +23,9 @@ public struct SDCardImportSheet: View {
     public let onOpenImportedFolder: (URL) -> Void
     public let onConfigureEditingRoot: () -> Void
 
-    @ViewState private var showRangeCalendarPopover: Bool = false
-
-    private static let rangeSummaryFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateStyle = .medium
-        f.timeStyle = .none
-        return f
-    }()
-
     public init(
         editingRoot: URL?,
+        finalRoot: URL? = nil,
         dayCutoffHour: Int,
         scrollSpanDays: Int,
         thumbnailWidth: Double,
@@ -50,6 +43,7 @@ public struct SDCardImportSheet: View {
         self._importVM = StateObject(
             wrappedValue: SDCardImportViewModel(
                 editingRoot: editingRoot,
+                finalRoot: finalRoot,
                 dayCutoffHour: dayCutoffHour,
                 scrollSpanDays: scrollSpanDays,
                 thumbnailWidth: thumbnailWidth,
@@ -62,6 +56,7 @@ public struct SDCardImportSheet: View {
             )
         )
         self.liveEditingRoot = editingRoot
+        self.liveFinalRoot = finalRoot
         self.liveRenameMode = renameMode
         self.liveZeroPadNumbers = zeroPadNumbers
         self.appearanceMode = appearanceMode
@@ -106,6 +101,9 @@ public struct SDCardImportSheet: View {
         .onChange(of: liveEditingRoot) { _, newRoot in
             importVM.editingRoot = newRoot
         }
+        .onChange(of: liveFinalRoot) { _, newRoot in
+            importVM.finalRoot = newRoot
+        }
         .onChange(of: liveRenameMode) { _, newMode in
             importVM.renameMode = newMode
         }
@@ -114,9 +112,22 @@ public struct SDCardImportSheet: View {
         }
         .onAppear {
             importVM.editingRoot = liveEditingRoot
+            importVM.finalRoot = liveFinalRoot
             importVM.renameMode = liveRenameMode
             importVM.zeroPadNumbers = liveZeroPadNumbers
             importVM.refreshDetectedCards()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("FujiCullRefreshImporterWindow"))) { _ in
+            importVM.refreshMountedCardsAndActiveSource()
+        }
+        .sheet(isPresented: $importVM.showOverlapConfirmationSheet) {
+            ImportOverlapConfirmationSheet(
+                matches: importVM.pendingOverlapMatches,
+                resolutions: $importVM.overlapResolutions,
+                appearanceMode: appearanceMode,
+                onConfirm: { importVM.confirmOverlapsAndStartImport() },
+                onCancel: { importVM.showOverlapConfirmationSheet = false }
+            )
         }
     }
 
@@ -430,11 +441,6 @@ public struct SDCardImportSheet: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .frame(width: 210)
-                    .onChange(of: importVM.dateFilterMode) { _, newMode in
-                        if newMode == .dateRange {
-                            showRangeCalendarPopover = true
-                        }
-                    }
 
                     if importVM.dateFilterMode == .dateRoller {
                         HStack(spacing: 5) {
@@ -476,48 +482,13 @@ public struct SDCardImportSheet: View {
                             .controlSize(.small)
                         }
                     } else {
-                        // Date Range mode: Single Interactive Calendar trigger summary pill
-                        let lo = min(importVM.customRangeStart, importVM.customRangeEnd)
-                        let hi = max(importVM.customRangeStart, importVM.customRangeEnd)
-                        let rangeText = "\(Self.rangeSummaryFormatter.string(from: lo))  →  \(Self.rangeSummaryFormatter.string(from: hi))"
-
-                        Button {
-                            showRangeCalendarPopover.toggle()
-                        } label: {
-                            HStack(spacing: 7) {
-                                Image(systemName: "calendar")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(CullFlag.keepRAW.badgeColor)
-                                Text(rangeText)
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(CullTheme.primaryText)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .foregroundStyle(CullTheme.secondaryText)
-                            }
-                            .padding(.horizontal, 11)
-                            .frame(height: 28)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(CullTheme.canvasBackground)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .stroke(showRangeCalendarPopover ? CullFlag.keepRAW.badgeColor : CullTheme.strongBorder, lineWidth: 1)
-                                    )
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .popover(isPresented: $showRangeCalendarPopover, arrowEdge: .bottom) {
-                            PhotoMonthCalendarView(
-                                mode: .rangeSelection(
-                                    startDate: $importVM.customRangeStart,
-                                    endDate: $importVM.customRangeEnd
-                                ),
-                                photoCountByDayKey: importVM.photoCountByDayKey,
-                                appearanceMode: appearanceMode
-                            )
-                        }
-                        .help("Open interactive calendar to pick start and end dates")
+                        // Date Range mode: Shared Fluid Custom Calendar + Plain Backspace-Editable Start/End Fields
+                        EditableDateRangeControl(
+                            startDate: $importVM.customRangeStart,
+                            endDate: $importVM.customRangeEnd,
+                            photoCountByDayKey: importVM.photoCountByDayKey,
+                            appearanceMode: appearanceMode
+                        )
                     }
                 }
 
@@ -634,8 +605,8 @@ public struct SDCardImportSheet: View {
                 .controlSize(.small)
 
                 if groups.count > 1 {
-                    Button(importVM.collapsedGroupIndices.isEmpty ? "Collapse All" : "Expand All") {
-                        if importVM.collapsedGroupIndices.isEmpty {
+                    Button(importVM.collapsedGroupIDs.isEmpty ? "Collapse All" : "Expand All") {
+                        if importVM.collapsedGroupIDs.isEmpty {
                             importVM.collapseAllGroups()
                         } else {
                             importVM.expandAllGroups()
@@ -702,20 +673,16 @@ public struct SDCardImportSheet: View {
                             group: group,
                             editingRoot: importVM.editingRoot,
                             columnsPerRow: columnsPerRow,
-                            isCollapsed: importVM.collapsedGroupIndices.contains(group.groupIndex),
+                            isCollapsed: importVM.collapsedGroupIDs.contains(group.id),
                             renameMode: importVM.renameMode,
                             zeroPadNumbers: importVM.zeroPadNumbers,
                             imagePipeline: importVM.imagePipeline,
                             descriptionBinding: Binding(
-                                get: {
-                                    group.groupIndex < importVM.groupDescriptions.count
-                                        ? importVM.groupDescriptions[group.groupIndex]
-                                        : ""
-                                },
-                                set: { importVM.setDescription($0, forGroupIndex: group.groupIndex) }
+                                get: { importVM.description(forGroupID: group.id) },
+                                set: { importVM.setDescription($0, forGroupID: group.id) }
                             ),
                             onToggleCollapse: {
-                                importVM.toggleGroupCollapsed(group.groupIndex)
+                                importVM.toggleGroupCollapsed(group.id)
                             },
                             onSplitBeforeGlobalIndex: { globalIdx in
                                 importVM.splitBefore(globalItemIndex: globalIdx)
@@ -756,7 +723,7 @@ public struct SDCardImportSheet: View {
                     .foregroundStyle(CullTheme.primaryText)
 
                 Button("Copy \(importVM.selectedTotalFiles) Files to EDITING") {
-                    importVM.startCopyImport()
+                    importVM.requestStartCopyImport()
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(importVM.editingRoot == nil || groups.isEmpty)
@@ -1392,5 +1359,165 @@ private struct DraggableGroupSeparatorBar: View {
             return "Dragging boundary…"
         }
         return "Drag Divider"
+    }
+}
+
+// MARK: - Overlapping Dates Confirmation Sheet (Section 6)
+
+private struct ImportOverlapConfirmationSheet: View {
+    let matches: [ImportOverlapMatch]
+    @Binding var resolutions: [UUID: ImportOverlapChoice]
+    let appearanceMode: AppAppearanceMode
+    let onConfirm: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "calendar.badge.exclamationmark")
+                    .font(.system(size: 22))
+                    .foregroundStyle(CullFlag.keepBoth.badgeColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Overlapping Dates Detected")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(CullTheme.primaryText)
+                    Text("\(matches.count) import group\(matches.count == 1 ? "" : "s") overlap\(matches.count == 1 ? "s" : "") existing shoot folder\(matches.count == 1 ? "" : "s") in EDITING/.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(CullTheme.secondaryText)
+                }
+                Spacer()
+            }
+
+            Divider().overlay(CullTheme.hairlineBorder)
+
+            Text("Merging inherits the existing folder's custom description, extends its compact date range across EDITING/, EDITING/jpegs/, and FINAL/ if needed, skips exact duplicates, and continues numbering from max + 1.")
+                .font(.system(size: 11))
+                .foregroundStyle(CullTheme.secondaryText)
+
+            ScrollView {
+                VStack(spacing: 10) {
+                    ForEach(matches) { match in
+                        overlapCard(match: match)
+                    }
+                }
+            }
+            .frame(maxHeight: 340)
+
+            Divider().overlay(CullTheme.hairlineBorder)
+
+            HStack {
+                Spacer()
+                Button("Cancel", action: onCancel)
+                    .keyboardShortcut(.cancelAction)
+                Button("Proceed with Import", action: onConfirm)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 580)
+        .background(CullTheme.surfaceBackground)
+        .preferredColorScheme(appearanceMode.preferredColorScheme)
+    }
+
+    private func overlapCard(match: ImportOverlapMatch) -> some View {
+        let groupID = match.group.id
+        let defaultTarget = match.overlappingExistingFolders.first?.url
+        let currentChoice = resolutions[groupID] ?? (defaultTarget.map { .mergeIntoExisting(targetFolderURL: $0) } ?? .createSeparateFolder)
+        let isMergeSelected: Bool = {
+            if case .mergeIntoExisting = currentChoice { return true }
+            return false
+        }()
+        let selectedTargetURL: URL? = {
+            if case .mergeIntoExisting(let url) = currentChoice { return url }
+            return defaultTarget
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "photo.on.rectangle.angled")
+                    .font(.system(size: 11))
+                    .foregroundStyle(CullTheme.secondaryText)
+                Text(match.group.computedFolderName)
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(CullTheme.primaryText)
+                Spacer()
+                Text("\(match.group.items.count) shot\(match.group.items.count == 1 ? "" : "s") · \(match.group.totalFileCount) files")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(CullTheme.secondaryText)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                // Option 1 (Default): Merge into existing folder
+                HStack(spacing: 8) {
+                    Button {
+                        if let url = selectedTargetURL ?? defaultTarget {
+                            resolutions[groupID] = .mergeIntoExisting(targetFolderURL: url)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: isMergeSelected ? "largecircle.fill.circle" : "circle")
+                                .font(.system(size: 12))
+                                .foregroundStyle(isMergeSelected ? CullFlag.keepRAW.badgeColor : CullTheme.mutedText)
+                            Text("Merge into existing folder:")
+                                .font(.system(size: 11.5, weight: isMergeSelected ? .semibold : .regular))
+                                .foregroundStyle(CullTheme.primaryText)
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    if match.overlappingExistingFolders.count > 1 {
+                        Picker(
+                            "Target Folder",
+                            selection: Binding<URL>(
+                                get: { selectedTargetURL ?? match.overlappingExistingFolders[0].url },
+                                set: { resolutions[groupID] = .mergeIntoExisting(targetFolderURL: $0) }
+                            )
+                        ) {
+                            ForEach(match.overlappingExistingFolders) { existing in
+                                Text("\(existing.relativePath) (\(existing.rawCount) RAW, \(existing.jpegCount) JPG)")
+                                    .tag(existing.url)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: 320)
+                    } else if let only = match.overlappingExistingFolders.first {
+                        HStack(spacing: 5) {
+                            Text(only.relativePath)
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(CullTheme.primaryText)
+                            Text("(\(only.rawCount) RAW · \(only.jpegCount) JPG)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(CullTheme.secondaryText)
+                        }
+                    }
+                }
+
+                // Option 2: Create a separate folder
+                Button {
+                    resolutions[groupID] = .createSeparateFolder
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: !isMergeSelected ? "largecircle.fill.circle" : "circle")
+                            .font(.system(size: 12))
+                            .foregroundStyle(!isMergeSelected ? CullFlag.keepRAW.badgeColor : CullTheme.mutedText)
+                        Text("Create a separate folder instead")
+                            .font(.system(size: 11.5, weight: !isMergeSelected ? .semibold : .regular))
+                            .foregroundStyle(CullTheme.primaryText)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.leading, 4)
+        }
+        .padding(11)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(CullTheme.canvasBackground)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                )
+        )
     }
 }

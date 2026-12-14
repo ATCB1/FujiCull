@@ -28,22 +28,27 @@ public struct DecodedPhotoImage: Sendable {
     public let nativePixelSize: CGSize
     /// For RAW files, reports `CIRAWFilter.isLensCorrectionSupported`. Always `true` for JPEGs.
     public let isLensCorrectionSupported: Bool
+    /// True only when a true RAW demosaic stalled/failed and we fell back to the embedded preview for display.
+    public let isFallbackEmbeddedPreview: Bool
 
     public init(
         image: CGImage,
         tier: DecodeTier,
         nativePixelSize: CGSize,
-        isLensCorrectionSupported: Bool
+        isLensCorrectionSupported: Bool,
+        isFallbackEmbeddedPreview: Bool = false
     ) {
         self.image = image
         self.tier = tier
         self.nativePixelSize = nativePixelSize
         self.isLensCorrectionSupported = isLensCorrectionSupported
+        self.isFallbackEmbeddedPreview = isFallbackEmbeddedPreview
     }
 
     /// True if `image` already covers full native resolution (no Stage 2 full decode needed).
     public var coversFullResolution: Bool {
-        tier.isFullResolution
+        if isFallbackEmbeddedPreview { return true }
+        return tier.isFullResolution
             || (CGFloat(image.width) >= nativePixelSize.width * 0.98
                 && CGFloat(image.height) >= nativePixelSize.height * 0.98)
     }
@@ -54,6 +59,8 @@ public enum ImageDecodeError: LocalizedError, Sendable {
     case rawOutputUnavailable(URL)
     case jpegLoadFailed(URL)
     case cgImageRenderFailed(URL)
+    case timedOut(URL, seconds: Double)
+    case cancelled(URL)
 
     public var errorDescription: String? {
         switch self {
@@ -65,12 +72,16 @@ public enum ImageDecodeError: LocalizedError, Sendable {
             return "Unable to load JPEG image: \(url.lastPathComponent)"
         case .cgImageRenderFailed(let url):
             return "Failed to render image into display buffer: \(url.lastPathComponent)"
+        case .timedOut(let url, let seconds):
+            return "RAW decode timed out after \(Int(round(seconds)))s for \(url.lastPathComponent)."
+        case .cancelled(let url):
+            return "Decode cancelled for \(url.lastPathComponent)."
         }
     }
 }
 
-/// Thread-safe wrapper around Apple's Metal-backed `CIContext`.
-private final class SharedCIContextBox: @unchecked Sendable {
+/// Isolated `CIContext` worker so two concurrent RAW decodes never contend on the same Metal `CIContext`.
+private final class CIContextWorker: @unchecked Sendable {
     let context: CIContext
     let fallbackContext: CIContext
     let outputColorSpace: CGColorSpace
@@ -104,126 +115,356 @@ private final class SharedCIContextBox: @unchecked Sendable {
     }
 
     func renderCGImage(_ image: CIImage, from extent: CGRect) -> CGImage? {
-        if let gpuImage = context.createCGImage(
-            image,
-            from: extent,
-            format: .RGBA8,
-            colorSpace: outputColorSpace
-        ) {
-            return gpuImage
+        autoreleasepool {
+            if let gpuImage = context.createCGImage(
+                image,
+                from: extent,
+                format: .RGBA8,
+                colorSpace: outputColorSpace
+            ) {
+                return gpuImage
+            }
+            return fallbackContext.createCGImage(
+                image,
+                from: extent,
+                format: .RGBA8,
+                colorSpace: outputColorSpace
+            )
         }
-        return fallbackContext.createCGImage(
-            image,
-            from: extent,
-            format: .RGBA8,
-            colorSpace: outputColorSpace
-        )
+    }
+}
+
+/// Single-shot lock-guarded continuation gate supporting immediate cancellation and hard timeout.
+private final class DecodeAsyncGate<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+    private var timeoutWorkItem: DispatchWorkItem?
+    private var isDone = false
+    private var isCancelled = false
+
+    var shouldAbort: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isDone || isCancelled
+    }
+
+    func install(
+        _ continuation: CheckedContinuation<T, Error>,
+        timeoutQueue: DispatchQueue,
+        timeoutSeconds: TimeInterval,
+        onTimeout: @escaping @Sendable () -> Error
+    ) {
+        lock.lock()
+        if isDone || isCancelled {
+            isDone = true
+            lock.unlock()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        self.continuation = continuation
+        let item = DispatchWorkItem { [weak self] in
+            self?.finish(with: .failure(onTimeout()))
+        }
+        self.timeoutWorkItem = item
+        lock.unlock()
+        timeoutQueue.asyncAfter(deadline: .now() + timeoutSeconds, execute: item)
+    }
+
+    func cancel() {
+        lock.lock()
+        isCancelled = true
+        let cont = isDone ? nil : continuation
+        let item = timeoutWorkItem
+        isDone = true
+        continuation = nil
+        timeoutWorkItem = nil
+        lock.unlock()
+        item?.cancel()
+        cont?.resume(throwing: CancellationError())
+    }
+
+    func finish(with result: Result<T, Error>) {
+        lock.lock()
+        guard !isDone else {
+            lock.unlock()
+            return
+        }
+        isDone = true
+        let cont = continuation
+        let item = timeoutWorkItem
+        continuation = nil
+        timeoutWorkItem = nil
+        lock.unlock()
+        item?.cancel()
+        cont?.resume(with: result)
+    }
+}
+
+/// Dedicated bounded GCD decode pool keeping all heavy `CIRAWFilter` and `CIContext` work completely off
+/// Swift's shared cooperative thread pool, bounded to at most 2 concurrent RAW decodes with isolated
+/// per-worker `CIContext` instances and strict `autoreleasepool` scoping.
+private final class BoundedDecodePool: @unchecked Sendable {
+    static let maxConcurrentRAWDecodes = 2
+    static let maxConcurrentJPEGDecodes = 4
+    static let maxConcurrentThumbnailDecodes = 4
+
+    let rawQueue = DispatchQueue(
+        label: "com.fujicull.raw-decode",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    let jpegQueue = DispatchQueue(
+        label: "com.fujicull.jpeg-decode",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    let thumbnailQueue = DispatchQueue(
+        label: "com.fujicull.thumb-decode",
+        qos: .utility,
+        attributes: .concurrent
+    )
+    let timeoutQueue = DispatchQueue(
+        label: "com.fujicull.decode-timeout",
+        qos: .userInitiated
+    )
+
+    let rawSemaphore = DispatchSemaphore(value: maxConcurrentRAWDecodes)
+    let jpegSemaphore = DispatchSemaphore(value: maxConcurrentJPEGDecodes)
+    let thumbnailSemaphore = DispatchSemaphore(value: maxConcurrentThumbnailDecodes)
+
+    private let workerLock = NSLock()
+    private var idleWorkers: [CIContextWorker] = []
+
+    func withIsolatedWorker<T>(_ body: (CIContextWorker) throws -> T) rethrows -> T {
+        let worker: CIContextWorker = {
+            workerLock.lock()
+            defer { workerLock.unlock() }
+            if let reused = idleWorkers.popLast() {
+                return reused
+            }
+            return CIContextWorker()
+        }()
+
+        defer {
+            workerLock.lock()
+            if idleWorkers.count < Self.maxConcurrentRAWDecodes + 1 {
+                idleWorkers.append(worker)
+            }
+            workerLock.unlock()
+        }
+
+        return try autoreleasepool {
+            try body(worker)
+        }
+    }
+
+    func runBoundedAsync<T: Sendable>(
+        url: URL,
+        queue: DispatchQueue,
+        semaphore: DispatchSemaphore,
+        timeoutSeconds: TimeInterval,
+        work: @escaping @Sendable (_ shouldAbort: @escaping @Sendable () -> Bool) throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let gate = DecodeAsyncGate<T>()
+        let effectiveTimeout = max(0.25, timeoutSeconds)
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                gate.install(
+                    continuation,
+                    timeoutQueue: timeoutQueue,
+                    timeoutSeconds: effectiveTimeout,
+                    onTimeout: { ImageDecodeError.timedOut(url, seconds: effectiveTimeout) }
+                )
+                if gate.shouldAbort {
+                    return
+                }
+
+                queue.async {
+                    if gate.shouldAbort {
+                        return
+                    }
+
+                    let waitResult = semaphore.wait(timeout: .now() + effectiveTimeout)
+                    if waitResult == .timedOut {
+                        gate.finish(with: .failure(ImageDecodeError.timedOut(url, seconds: effectiveTimeout)))
+                        return
+                    }
+
+                    defer { semaphore.signal() }
+
+                    if gate.shouldAbort {
+                        return
+                    }
+
+                    do {
+                        let result: T = try autoreleasepool {
+                            try work { gate.shouldAbort }
+                        }
+                        if gate.shouldAbort {
+                            return
+                        }
+                        gate.finish(with: .success(result))
+                    } catch {
+                        gate.finish(with: .failure(error))
+                    }
+                }
+            }
+        } onCancel: {
+            gate.cancel()
+        }
     }
 }
 
 /// Decodes true demosaiced RAW files via `CIRAWFilter` (never embedded JPEG previews)
-/// and EXIF-oriented JPEGs through a shared Metal-backed `CIContext`, supporting fast
-/// Stage 1 screen-sized proxies and lazy Stage 2 full 1:1 decodes.
+/// and EXIF-oriented JPEGs through dedicated bounded worker queues with isolated Metal-backed `CIContext`s,
+/// strict `autoreleasepool` memory release, immediate cancellation, and hard per-image decode timeouts.
 public struct RawImageDecoder: Sendable {
-    private let contextBox: SharedCIContextBox
+    public static let defaultDecodeTimeoutSeconds: TimeInterval = 12.0
 
-    public init() {
-        self.contextBox = SharedCIContextBox()
+    private let pool: BoundedDecodePool
+    public let decodeTimeoutSeconds: TimeInterval
+
+    public init(decodeTimeoutSeconds: TimeInterval = RawImageDecoder.defaultDecodeTimeoutSeconds) {
+        self.pool = BoundedDecodePool()
+        self.decodeTimeoutSeconds = decodeTimeoutSeconds
     }
 
-    /// Decodes a RAW file using `CIRAWFilter` full demosaicing (never embedded JPEG preview).
-    /// - When `tier == .proxy(maxPixelSize)`, sets `CIRAWFilter.scaleFactor` to fit `maxPixelSize`
-    ///   so 100MP files render fast and lightweight for Fit-to-View.
-    /// - Applies `isLensCorrectionEnabled` when `isLensCorrectionSupported` is true.
+    /// Synchronous bounded RAW demosaic via `CIRAWFilter` wrapped strictly inside `autoreleasepool`.
     public func decodeRAW(
         at url: URL,
         tier: DecodeTier = .full,
         lensCorrectionEnabled: Bool = true
     ) throws -> DecodedPhotoImage {
-        guard let rawFilter = CIRAWFilter(imageURL: url) else {
-            throw ImageDecodeError.unsupportedRAW(url)
-        }
-
-        // Disable draft mode so even screen proxies use genuine neutral RAW demosaicing.
-        rawFilter.isDraftModeEnabled = false
-        rawFilter.extendedDynamicRangeAmount = 0.0
-        rawFilter.isGamutMappingEnabled = true
-
-        // Apply EXIF orientation explicitly so upright dimensions match JPEG identically.
-        var exifOrientation = rawFilter.orientation
-        if let rawOrientationValue = rawFilter.properties[kCGImagePropertyOrientation as String] as? UInt32,
-           let parsed = CGImagePropertyOrientation(rawValue: rawOrientationValue) {
-            exifOrientation = parsed
-            rawFilter.orientation = parsed
-        }
-
-        let lensSupported = rawFilter.isLensCorrectionSupported
-        if lensSupported {
-            rawFilter.isLensCorrectionEnabled = lensCorrectionEnabled
-        }
-
-        // Compute upright native pixel dimensions for accurate 1:1 zoom mapping
-        let rawNative = rawFilter.nativeSize
-        let swapsDims: Bool
-        switch exifOrientation {
-        case .left, .leftMirrored, .right, .rightMirrored:
-            swapsDims = true
-        default:
-            swapsDims = false
-        }
-        let nativeUprightSize = CGSize(
-            width: swapsDims ? rawNative.height : rawNative.width,
-            height: swapsDims ? rawNative.width : rawNative.height
-        )
-
-        switch tier {
-        case .proxy(let maxPixelSize):
-            let maxNativeDim = max(nativeUprightSize.width, nativeUprightSize.height)
-            if maxNativeDim > CGFloat(maxPixelSize), maxNativeDim > 0 {
-                let factor = max(0.05, min(1.0, Float(maxPixelSize) / Float(maxNativeDim)))
-                rawFilter.scaleFactor = factor
-            } else {
-                rawFilter.scaleFactor = 1.0
-            }
-        case .full:
-            rawFilter.scaleFactor = 1.0
-        }
-
-        guard let outputImage = rawFilter.outputImage else {
-            throw ImageDecodeError.rawOutputUnavailable(url)
-        }
-
-        let extent = outputImage.extent
-        guard !extent.isEmpty, extent.width > 0, extent.height > 0 else {
-            throw ImageDecodeError.rawOutputUnavailable(url)
-        }
-
-        guard let cgImage = contextBox.renderCGImage(outputImage, from: extent) else {
-            throw ImageDecodeError.cgImageRenderFailed(url)
-        }
-
-        let finalNativeSize = (nativeUprightSize.width > 0 && nativeUprightSize.height > 0)
-            ? nativeUprightSize
-            : CGSize(width: CGFloat(cgImage.width), height: CGFloat(cgImage.height))
-
-        return DecodedPhotoImage(
-            image: cgImage,
+        pool.rawSemaphore.wait()
+        defer { pool.rawSemaphore.signal() }
+        return try decodeRAWInternal(
+            at: url,
             tier: tier,
-            nativePixelSize: finalNativeSize,
-            isLensCorrectionSupported: lensSupported
+            lensCorrectionEnabled: lensCorrectionEnabled,
+            shouldAbort: { false }
         )
     }
 
+    private func decodeRAWInternal(
+        at url: URL,
+        tier: DecodeTier,
+        lensCorrectionEnabled: Bool,
+        shouldAbort: () -> Bool
+    ) throws -> DecodedPhotoImage {
+        try pool.withIsolatedWorker { worker in
+            if shouldAbort() {
+                throw ImageDecodeError.cancelled(url)
+            }
+
+            guard let rawFilter = CIRAWFilter(imageURL: url) else {
+                throw ImageDecodeError.unsupportedRAW(url)
+            }
+
+            // Disable draft mode so even screen proxies use genuine neutral RAW demosaicing.
+            rawFilter.isDraftModeEnabled = false
+            rawFilter.extendedDynamicRangeAmount = 0.0
+            rawFilter.isGamutMappingEnabled = true
+
+            // Apply EXIF orientation explicitly so upright dimensions match JPEG identically.
+            var exifOrientation = rawFilter.orientation
+            if let rawOrientationValue = rawFilter.properties[kCGImagePropertyOrientation as String] as? UInt32,
+               let parsed = CGImagePropertyOrientation(rawValue: rawOrientationValue) {
+                exifOrientation = parsed
+                rawFilter.orientation = parsed
+            }
+
+            let lensSupported = rawFilter.isLensCorrectionSupported
+            if lensSupported {
+                rawFilter.isLensCorrectionEnabled = lensCorrectionEnabled
+            }
+
+            // Compute upright native pixel dimensions for accurate 1:1 zoom mapping
+            let rawNative = rawFilter.nativeSize
+            let swapsDims: Bool
+            switch exifOrientation {
+            case .left, .leftMirrored, .right, .rightMirrored:
+                swapsDims = true
+            default:
+                swapsDims = false
+            }
+            let nativeUprightSize = CGSize(
+                width: swapsDims ? rawNative.height : rawNative.width,
+                height: swapsDims ? rawNative.width : rawNative.height
+            )
+
+            switch tier {
+            case .proxy(let maxPixelSize):
+                let maxNativeDim = max(nativeUprightSize.width, nativeUprightSize.height)
+                if maxNativeDim > CGFloat(maxPixelSize), maxNativeDim > 0 {
+                    let factor = max(0.05, min(1.0, Float(maxPixelSize) / Float(maxNativeDim)))
+                    rawFilter.scaleFactor = factor
+                } else {
+                    rawFilter.scaleFactor = 1.0
+                }
+            case .full:
+                rawFilter.scaleFactor = 1.0
+            }
+
+            if shouldAbort() {
+                throw ImageDecodeError.cancelled(url)
+            }
+
+            guard let outputImage = rawFilter.outputImage else {
+                throw ImageDecodeError.rawOutputUnavailable(url)
+            }
+
+            let extent = outputImage.extent
+            guard !extent.isEmpty, extent.width > 0, extent.height > 0 else {
+                throw ImageDecodeError.rawOutputUnavailable(url)
+            }
+
+            if shouldAbort() {
+                throw ImageDecodeError.cancelled(url)
+            }
+
+            guard let cgImage = worker.renderCGImage(outputImage, from: extent) else {
+                throw ImageDecodeError.cgImageRenderFailed(url)
+            }
+
+            let finalNativeSize = (nativeUprightSize.width > 0 && nativeUprightSize.height > 0)
+                ? nativeUprightSize
+                : CGSize(width: CGFloat(cgImage.width), height: CGFloat(cgImage.height))
+
+            return DecodedPhotoImage(
+                image: cgImage,
+                tier: tier,
+                nativePixelSize: finalNativeSize,
+                isLensCorrectionSupported: lensSupported,
+                isFallbackEmbeddedPreview: false
+            )
+        }
+    }
+
     /// Decodes a JPEG file either as a fast ImageIO screen-sized proxy (Stage 1)
-    /// or a full-resolution EXIF-oriented image (Stage 2).
+    /// or a full-resolution EXIF-oriented image (Stage 2), strictly inside `autoreleasepool`.
     public func decodeJPEG(
         at url: URL,
         tier: DecodeTier = .full
     ) throws -> DecodedPhotoImage {
+        try autoreleasepool {
+            try decodeJPEGInternal(at: url, tier: tier, shouldAbort: { false })
+        }
+    }
+
+    private func decodeJPEGInternal(
+        at url: URL,
+        tier: DecodeTier,
+        shouldAbort: () -> Bool
+    ) throws -> DecodedPhotoImage {
+        if shouldAbort() {
+            throw ImageDecodeError.cancelled(url)
+        }
+
         let nativeSize = Self.readOrientedNativeSize(at: url)
 
         if case .proxy(let maxPixelSize) = tier {
-            // Fast hardware-accelerated downsampled decode via ImageIO (never allocates a full 100MP buffer!)
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
                 throw ImageDecodeError.jpegLoadFailed(url)
             }
@@ -245,18 +486,26 @@ public struct RawImageDecoder: Sendable {
             }
         }
 
+        if shouldAbort() {
+            throw ImageDecodeError.cancelled(url)
+        }
+
         // Full-resolution Stage 2 decode (respecting EXIF orientation and color profile)
         if let ciImage = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) {
             let extent = ciImage.extent
-            if !extent.isEmpty, extent.width > 0, extent.height > 0,
-               let rendered = contextBox.renderCGImage(ciImage, from: extent) {
-                let size = CGSize(width: CGFloat(rendered.width), height: CGFloat(rendered.height))
-                return DecodedPhotoImage(
-                    image: rendered,
-                    tier: .full,
-                    nativePixelSize: size,
-                    isLensCorrectionSupported: true
-                )
+            if !extent.isEmpty, extent.width > 0, extent.height > 0 {
+                let rendered: CGImage? = pool.withIsolatedWorker { worker in
+                    worker.renderCGImage(ciImage, from: extent)
+                }
+                if let rendered {
+                    let size = CGSize(width: CGFloat(rendered.width), height: CGFloat(rendered.height))
+                    return DecodedPhotoImage(
+                        image: rendered,
+                        tier: .full,
+                        nativePixelSize: size,
+                        isLensCorrectionSupported: true
+                    )
+                }
             }
         }
 
@@ -287,7 +536,7 @@ public struct RawImageDecoder: Sendable {
         )
     }
 
-    /// Unified decode entry point for main viewer display.
+    /// Unified synchronous decode entry point.
     public func decodeImage(
         at url: URL,
         role: ImageRole,
@@ -306,31 +555,137 @@ public struct RawImageDecoder: Sendable {
         }
     }
 
+    /// Unified async decode off Swift's cooperative pool on a dedicated bounded queue with hard timeout
+    /// and immediate task-cancellation wakeup.
+    public func decodeImageAsync(
+        at url: URL,
+        role: ImageRole,
+        tier: DecodeTier,
+        lensCorrectionEnabled: Bool,
+        timeoutSeconds: TimeInterval? = nil
+    ) async throws -> DecodedPhotoImage {
+        let timeout = timeoutSeconds ?? decodeTimeoutSeconds
+        let selfCopy = self
+        switch role {
+        case .raw:
+            return try await pool.runBoundedAsync(
+                url: url,
+                queue: pool.rawQueue,
+                semaphore: pool.rawSemaphore,
+                timeoutSeconds: timeout
+            ) { shouldAbort in
+                try selfCopy.decodeRAWInternal(
+                    at: url,
+                    tier: tier,
+                    lensCorrectionEnabled: lensCorrectionEnabled,
+                    shouldAbort: shouldAbort
+                )
+            }
+
+        case .jpeg:
+            return try await pool.runBoundedAsync(
+                url: url,
+                queue: pool.jpegQueue,
+                semaphore: pool.jpegSemaphore,
+                timeoutSeconds: timeout
+            ) { shouldAbort in
+                try selfCopy.decodeJPEGInternal(
+                    at: url,
+                    tier: tier,
+                    shouldAbort: shouldAbort
+                )
+            }
+        }
+    }
+
+    /// Fallback embedded preview extractor used ONLY when `CIRAWFilter` times out or fails on a RAW file,
+    /// so the user never sees an infinite spinner and can inspect or manually retry true RAW decoding.
+    public func decodeEmbeddedRAWPreview(at url: URL, maxPixelSize: Int = 2560) -> DecodedPhotoImage? {
+        autoreleasepool {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+                return nil
+            }
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            guard let previewCG = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) else {
+                return nil
+            }
+            let native = Self.readOrientedNativeSize(at: url)
+                ?? CGSize(width: CGFloat(previewCG.width), height: CGFloat(previewCG.height))
+            return DecodedPhotoImage(
+                image: previewCG,
+                tier: .proxy(maxPixelSize: maxPixelSize),
+                nativePixelSize: native,
+                isLensCorrectionSupported: true,
+                isFallbackEmbeddedPreview: true
+            )
+        }
+    }
+
+    public func decodeEmbeddedRAWPreviewAsync(at url: URL, maxPixelSize: Int = 2560) async -> DecodedPhotoImage? {
+        let selfCopy = self
+        return try? await pool.runBoundedAsync(
+            url: url,
+            queue: pool.thumbnailQueue,
+            semaphore: pool.thumbnailSemaphore,
+            timeoutSeconds: 6.0
+        ) { shouldAbort in
+            guard !shouldAbort(),
+                  let preview = selfCopy.decodeEmbeddedRAWPreview(at: url, maxPixelSize: maxPixelSize) else {
+                throw ImageDecodeError.rawOutputUnavailable(url)
+            }
+            return preview
+        }
+    }
+
     /// Fast thumbnail decoding for filmstrip and Gallery View via `CGImageSourceCreateThumbnailAtIndex`.
     public func decodeThumbnail(at url: URL, maxPixelSize: Int = 360) -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            return nil
+        autoreleasepool {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+                return nil
+            }
+
+            let fastOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+
+            if let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, fastOptions as CFDictionary) {
+                return thumb
+            }
+
+            let fallbackOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, fallbackOptions as CFDictionary)
         }
+    }
 
-        let fastOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-
-        if let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, fastOptions as CFDictionary) {
+    /// Dedicated-queue bounded async thumbnail decoder (off Swift's cooperative thread pool).
+    public func decodeThumbnailAsync(at url: URL, maxPixelSize: Int = 360) async -> CGImage? {
+        let selfCopy = self
+        return try? await pool.runBoundedAsync(
+            url: url,
+            queue: pool.thumbnailQueue,
+            semaphore: pool.thumbnailSemaphore,
+            timeoutSeconds: 8.0
+        ) { shouldAbort in
+            guard !shouldAbort(),
+                  let thumb = selfCopy.decodeThumbnail(at: url, maxPixelSize: maxPixelSize) else {
+                throw ImageDecodeError.jpegLoadFailed(url)
+            }
             return thumb
         }
-
-        let fallbackOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, fallbackOptions as CFDictionary)
     }
 
     // MARK: - Helpers

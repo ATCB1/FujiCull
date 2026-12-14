@@ -536,7 +536,7 @@ struct FujiCullTests {
                 calendar: cal
             )
             #expect(mergedGroups.count == 1)
-            #expect(mergedGroups[0].computedFolderName == "2026-12-10 to 2026-12-11 - London Trip")
+            #expect(mergedGroups[0].computedFolderName == "2026-12-10 to 11 - London Trip")
 
             // Execute copy-only import
             let engine = SDCardImportEngine()
@@ -1321,5 +1321,459 @@ struct FujiCullTests {
         #expect(vm.libraryViewModel.lightboxTransform.isFitToView)
         vm.libraryViewModel.toggleLightboxFitAndOneToOne()
         #expect(vm.libraryViewModel.lightboxTransform == .oneToOne)
+    }
+
+    // MARK: - V3.3 Tests: Compact Dates, Rename & Merge, Overlap Merge, Filtered Auto-Advance, Cmd+R, Focus & Decode Isolation
+
+    @Test func v33CompactDateRangeFormattingParsingOverlapAndFlexibleUserDateParsing() throws {
+        // 1. All four compact formatting rules
+        #expect(ShootDateRangeFormatter.format(startDayKey: "2026-10-01", endDayKey: "2026-10-01") == "2026-10-01")
+        #expect(ShootDateRangeFormatter.format(startDayKey: "2026-10-07", endDayKey: "2026-10-08") == "2026-10-07 to 08")
+        #expect(ShootDateRangeFormatter.format(startDayKey: "2026-09-27", endDayKey: "2026-09-28") == "2026-09-27 to 28")
+        #expect(ShootDateRangeFormatter.format(startDayKey: "2026-11-29", endDayKey: "2026-12-01") == "2026-11-29 to 12-01")
+        #expect(ShootDateRangeFormatter.format(startDayKey: "2026-12-30", endDayKey: "2027-01-02") == "2026-12-30 to 2027-01-02")
+
+        // 2. Parsing all four formats + descriptions + pass suffixes
+        let pSingle = try #require(ShootDateRangeFormatter.parse(folderName: "2026-10-01 - Morning Walk 2P"))
+        #expect(pSingle.startDayKey == "2026-10-01")
+        #expect(pSingle.endDayKey == "2026-10-01")
+        #expect(pSingle.customDescription == "Morning Walk")
+        #expect(pSingle.passCount == 2)
+
+        let pSameMonth = try #require(ShootDateRangeFormatter.parse(folderName: "2026-10-07 to 08 - Kyoto"))
+        #expect(pSameMonth.startDayKey == "2026-10-07")
+        #expect(pSameMonth.endDayKey == "2026-10-08")
+        #expect(pSameMonth.customDescription == "Kyoto")
+        #expect(pSameMonth.passCount == 0)
+
+        let pCrossMonth = try #require(ShootDateRangeFormatter.parse(folderName: "2026-11-29 to 12-01 - Roadtrip 1P"))
+        #expect(pCrossMonth.startDayKey == "2026-11-29")
+        #expect(pCrossMonth.endDayKey == "2026-12-01")
+        #expect(pCrossMonth.customDescription == "Roadtrip")
+        #expect(pCrossMonth.passCount == 1)
+
+        let pCrossYear = try #require(ShootDateRangeFormatter.parse(folderName: "2026-12-30 to 2027-01-02"))
+        #expect(pCrossYear.startDayKey == "2026-12-30")
+        #expect(pCrossYear.endDayKey == "2027-01-02")
+        #expect(pCrossYear.customDescription == "")
+
+        // 3. Overlap detection
+        #expect(ShootDateRangeFormatter.rangesOverlap(startA: "2026-10-07", endA: "2026-10-08", startB: "2026-10-08", endB: "2026-10-10"))
+        #expect(!ShootDateRangeFormatter.rangesOverlap(startA: "2026-10-07", endA: "2026-10-08", startB: "2026-10-09", endB: "2026-10-10"))
+
+        // 4. Flexible typed date inputs (`DD/MM/YYYY`, `D/M/YYYY`, `YYYY-MM-DD`, invalid rejection)
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone.current
+        let d1 = try #require(ShootDateRangeFormatter.parseFlexibleUserDate("07/10/2026", calendar: cal))
+        let d2 = try #require(ShootDateRangeFormatter.parseFlexibleUserDate("7/10/2026", calendar: cal))
+        let d3 = try #require(ShootDateRangeFormatter.parseFlexibleUserDate("2026-10-07", calendar: cal))
+        #expect(cal.isDate(d1, inSameDayAs: d2))
+        #expect(cal.isDate(d2, inSameDayAs: d3))
+        #expect(ShootDateRangeFormatter.parseFlexibleUserDate("31/02/2026", calendar: cal) == nil)
+        #expect(ShootDateRangeFormatter.parseFlexibleUserDate("not-a-date", calendar: cal) == nil)
+    }
+
+    @Test func v33PostImportRenameSyncsEditingJpegsFinalFilesAndCullState() async throws {
+        try await withTempDirectory { root in
+            let editingRoot = root.appendingPathComponent("EDITING", isDirectory: true)
+            let finalRoot = root.appendingPathComponent("FINAL", isDirectory: true)
+            let oldShoot = editingRoot.appendingPathComponent("2026-10-07", isDirectory: true)
+            let oldJPEGs = editingRoot.appendingPathComponent("jpegs/2026-10-07", isDirectory: true)
+            let oldFinal = finalRoot.appendingPathComponent("2026-10-07", isDirectory: true)
+            let oldMisc = oldFinal.appendingPathComponent("misc", isDirectory: true)
+            let existingCollision = editingRoot.appendingPathComponent("2026-10-07 - Taken", isDirectory: true)
+
+            for dir in [oldShoot, oldJPEGs, oldFinal, oldMisc, existingCollision] {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+
+            try Data("raw1".utf8).write(to: oldShoot.appendingPathComponent("1 - 2026-10-07.RAF"))
+            try Data("jpg1".utf8).write(to: oldJPEGs.appendingPathComponent("1 - 2026-10-07.JPG"))
+            try Data("raw2".utf8).write(to: oldShoot.appendingPathComponent("2 - 2026-10-07.RAF"))
+            try Data("jpg2".utf8).write(to: oldJPEGs.appendingPathComponent("2 - 2026-10-07.JPG"))
+            try Data("final1".utf8).write(to: oldFinal.appendingPathComponent("1 - 2026-10-07.JPG"))
+            try Data("misc2".utf8).write(to: oldMisc.appendingPathComponent("2 - 2026-10-07.JPG"))
+
+            // Persist a staged flag & confirmed Keep Both in `.cull_state.json`
+            let persistence = CullStatePersistence()
+            try persistence.save(
+                decisions: ["1 - 2026-10-07": .keepRAW],
+                confirmedKeepBoth: Set(["2 - 2026-10-07"]),
+                in: oldShoot
+            )
+
+            let service = ShootFolderManagementService()
+            #expect(service.folderUsesAutoNaming(shootFolder: oldShoot, editingRoot: editingRoot))
+
+            // Collision aborts cleanly without touching anything
+            var collisionCaught = false
+            do {
+                _ = try await service.renameShootFolder(
+                    shootFolder: oldShoot,
+                    newFolderName: "2026-10-07 - Taken",
+                    editingRoot: editingRoot,
+                    finalRoot: finalRoot,
+                    renameFilesInside: true,
+                    renameMode: .numberFirst,
+                    zeroPadNumbers: false
+                )
+            } catch {
+                collisionCaught = true
+            }
+            #expect(collisionCaught)
+            #expect(FileManager.default.fileExists(atPath: oldShoot.path))
+
+            // Valid synchronized rename across EDITING/, EDITING/jpegs/, FINAL/ (+ misc/), files, & .cull_state.json
+            let res = try await service.renameShootFolder(
+                shootFolder: oldShoot,
+                newFolderName: "2026-10-07 - London Walk",
+                editingRoot: editingRoot,
+                finalRoot: finalRoot,
+                renameFilesInside: true,
+                renameMode: .numberFirst,
+                zeroPadNumbers: false
+            )
+
+            #expect(res.newRelativePath == "2026-10-07 - London Walk")
+            #expect(res.renamedEditingJPEGsFolder)
+            #expect(res.renamedFinalFolder)
+            #expect(res.renamedPairCount == 2)
+            #expect(res.renamedFinalFileCount == 2)
+
+            let newShoot = editingRoot.appendingPathComponent("2026-10-07 - London Walk", isDirectory: true)
+            let newJPEGs = editingRoot.appendingPathComponent("jpegs/2026-10-07 - London Walk", isDirectory: true)
+            let newFinal = finalRoot.appendingPathComponent("2026-10-07 - London Walk", isDirectory: true)
+
+            #expect(!FileManager.default.fileExists(atPath: oldShoot.path))
+            #expect(FileManager.default.fileExists(atPath: newShoot.appendingPathComponent("1 - 2026-10-07 - London Walk.RAF").path))
+            #expect(FileManager.default.fileExists(atPath: newJPEGs.appendingPathComponent("1 - 2026-10-07 - London Walk.JPG").path))
+            #expect(FileManager.default.fileExists(atPath: newFinal.appendingPathComponent("1 - 2026-10-07 - London Walk.JPG").path))
+            #expect(FileManager.default.fileExists(atPath: newFinal.appendingPathComponent("misc/2 - 2026-10-07 - London Walk.JPG").path))
+
+            let newPairs = try FolderScanner().scan(shootFolder: newShoot, editingRoot: editingRoot)
+            let remappedState = persistence.loadState(from: newShoot, validPairs: newPairs)
+            #expect(remappedState.decisions[newPairs[0].id] == .keepRAW)
+            #expect(remappedState.confirmedKeepBoth.contains(newPairs[1].id))
+        }
+    }
+
+    @Test func v33PostImportMergeCombinesShootsAcrossAllRootsAndRemapsState() async throws {
+        try await withTempDirectory { root in
+            let editingRoot = root.appendingPathComponent("EDITING", isDirectory: true)
+            let finalRoot = root.appendingPathComponent("FINAL", isDirectory: true)
+            let day1 = editingRoot.appendingPathComponent("2026-10-07", isDirectory: true)
+            let day1J = editingRoot.appendingPathComponent("jpegs/2026-10-07", isDirectory: true)
+            let day1F = finalRoot.appendingPathComponent("2026-10-07", isDirectory: true)
+            let day2 = editingRoot.appendingPathComponent("2026-10-08", isDirectory: true)
+            let day2J = editingRoot.appendingPathComponent("jpegs/2026-10-08", isDirectory: true)
+            let day2FMisc = finalRoot.appendingPathComponent("2026-10-08/misc", isDirectory: true)
+
+            for dir in [day1, day1J, day1F, day2, day2J, day2FMisc] {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+
+            try Data("d1raw".utf8).write(to: day1.appendingPathComponent("1 - 2026-10-07.RAF"))
+            try Data("d1jpg".utf8).write(to: day1J.appendingPathComponent("1 - 2026-10-07.JPG"))
+            try Data("d1fin".utf8).write(to: day1F.appendingPathComponent("1 - 2026-10-07.JPG"))
+
+            try Data("d2raw".utf8).write(to: day2.appendingPathComponent("1 - 2026-10-08.RAF"))
+            try Data("d2jpg".utf8).write(to: day2J.appendingPathComponent("1 - 2026-10-08.JPG"))
+            try Data("d2msc".utf8).write(to: day2FMisc.appendingPathComponent("1 - 2026-10-08.JPG"))
+
+            let persistence = CullStatePersistence()
+            try persistence.save(decisions: ["1 - 2026-10-07": .keepJPEG], in: day1)
+            try persistence.save(decisions: [:], confirmedKeepBoth: Set(["1 - 2026-10-08"]), in: day2)
+
+            let service = ShootFolderManagementService()
+            let range = try #require(service.computeCombinedDateRange(for: [day1, day2], editingRoot: editingRoot))
+            let mergedName = ShootDateRangeFormatter.buildFolderName(
+                startDayKey: range.start,
+                endDayKey: range.end,
+                customDescription: "Kyoto"
+            )
+            #expect(mergedName == "2026-10-07 to 08 - Kyoto")
+
+            let mergeRes = try await service.mergeShootFolders(
+                sourceFolders: [day1, day2],
+                mergedFolderName: mergedName,
+                editingRoot: editingRoot,
+                finalRoot: finalRoot,
+                renumberChronologically: true,
+                renameMode: .numberFirst,
+                zeroPadNumbers: false
+            )
+
+            #expect(mergeRes.movedRAWCount == 2)
+            #expect(mergeRes.movedJPEGCount == 2)
+            #expect(mergeRes.movedFinalCount == 2)
+            #expect(mergeRes.removedSourceFolderCount == 2)
+
+            // Empty source folders cleaned up across EDITING/, EDITING/jpegs/, and FINAL/
+            #expect(!FileManager.default.fileExists(atPath: day1.path))
+            #expect(!FileManager.default.fileExists(atPath: day2.path))
+            #expect(!FileManager.default.fileExists(atPath: day1J.path))
+            #expect(!FileManager.default.fileExists(atPath: day2J.path))
+            #expect(!FileManager.default.fileExists(atPath: day1F.path))
+            #expect(!FileManager.default.fileExists(atPath: finalRoot.appendingPathComponent("2026-10-08").path))
+
+            let mergedShoot = mergeRes.mergedShootFolderURL
+            let mergedPairs = try FolderScanner().scan(shootFolder: mergedShoot, editingRoot: editingRoot)
+            #expect(mergedPairs.count == 2)
+            #expect(mergedPairs.allSatisfy { $0.pairType == .paired })
+            #expect(mergedPairs[0].baseName == "1 - 2026-10-07 to 08 - Kyoto")
+            #expect(mergedPairs[1].baseName == "2 - 2026-10-07 to 08 - Kyoto")
+
+            // Merged `.cull_state.json` preserved BOTH staged flag and confirmed Keep Both!
+            let mergedState = persistence.loadState(from: mergedShoot, validPairs: mergedPairs)
+            #expect(mergedState.decisions.values.contains(.keepJPEG))
+            #expect(mergedState.confirmedKeepBoth.count == 1)
+
+            // FINAL/ + FINAL/.../misc/ merged cleanly
+            let mergedFinal = finalRoot.appendingPathComponent("2026-10-07 to 08 - Kyoto", isDirectory: true)
+            #expect(FileManager.default.fileExists(atPath: mergedFinal.path))
+            #expect(FileManager.default.fileExists(atPath: mergedFinal.appendingPathComponent("misc").path))
+        }
+    }
+
+    @Test func v33OverlappingImportDetectionExtendsRangeSkipsDuplicatesAndContinuesNumbering() async throws {
+        try await withTempDirectory { root in
+            let editingRoot = root.appendingPathComponent("EDITING", isDirectory: true)
+            let finalRoot = root.appendingPathComponent("FINAL", isDirectory: true)
+            let cardDir = root.appendingPathComponent("SD_CARD", isDirectory: true)
+
+            let existingShoot = editingRoot.appendingPathComponent("2026-10-07 - Street", isDirectory: true)
+            let existingJPEGs = editingRoot.appendingPathComponent("jpegs/2026-10-07 - Street", isDirectory: true)
+            let existingFinal = finalRoot.appendingPathComponent("2026-10-07 - Street", isDirectory: true)
+
+            for dir in [existingShoot, existingJPEGs, existingFinal, cardDir] {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+
+            // Already imported pair #1 (identical bytes will be on SD card!)
+            let dupRAWBytes = Data("duplicate-raw-bytes-001".utf8)
+            let dupJPGBytes = Data("duplicate-jpg-bytes-001".utf8)
+            try dupRAWBytes.write(to: existingShoot.appendingPathComponent("1 - 2026-10-07 - Street.RAF"))
+            try dupJPGBytes.write(to: existingJPEGs.appendingPathComponent("1 - 2026-10-07 - Street.JPG"))
+            try Data("final-existing".utf8).write(to: existingFinal.appendingPathComponent("1 - 2026-10-07 - Street.JPG"))
+
+            // SD Card has pair #1 (duplicate from Oct 7) + brand new pair #2 from Oct 8 (extends range!)
+            let cardDupRAW = cardDir.appendingPathComponent("DSCF0001.RAF")
+            let cardDupJPG = cardDir.appendingPathComponent("DSCF0001.JPG")
+            let cardNewRAW = cardDir.appendingPathComponent("DSCF0002.RAF")
+            let cardNewJPG = cardDir.appendingPathComponent("DSCF0002.JPG")
+            try dupRAWBytes.write(to: cardDupRAW)
+            try dupJPGBytes.write(to: cardDupJPG)
+            try Data("brand-new-raw-002".utf8).write(to: cardNewRAW)
+            try Data("brand-new-jpg-002".utf8).write(to: cardNewJPG)
+
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = TimeZone.current
+            let oct7 = cal.date(from: DateComponents(year: 2026, month: 10, day: 7, hour: 15))!
+            let oct8 = cal.date(from: DateComponents(year: 2026, month: 10, day: 8, hour: 11))!
+
+            let items = [
+                ImportPhotoItem(id: "c1", baseName: "DSCF0001", rawURL: cardDupRAW, jpegURL: cardDupJPG, captureDate: oct7, hasEXIFDate: true, totalSizeBytes: 50),
+                ImportPhotoItem(id: "c2", baseName: "DSCF0002", rawURL: cardNewRAW, jpegURL: cardNewJPG, captureDate: oct8, hasEXIFDate: true, totalSizeBytes: 50)
+            ]
+            let groupID = UUID()
+            let groups = ImportGroupingEngine.buildGroups(
+                items: items,
+                splitIndices: [],
+                descriptions: [""],
+                groupIDs: [groupID],
+                cutoffHour: 4,
+                calendar: cal
+            )
+            #expect(groups.count == 1)
+            #expect(groups[0].computedFolderName == "2026-10-07 to 08")
+
+            // 1. Overlap detector catches `2026-10-07 - Street`
+            let overlaps = ImportOverlapDetector.detectOverlaps(groups: groups, editingRoot: editingRoot)
+            #expect(overlaps.count == 1)
+            #expect(overlaps[0].overlappingExistingFolders.map(\.relativePath) == ["2026-10-07 - Street"])
+
+            // 2. Merge into existing folder:
+            //    - Extends folder name to `2026-10-07 to 08 - Street` across EDITING/, EDITING/jpegs/, and FINAL/
+            //    - Skips the 2 identical duplicate files (DSCF0001 RAF+JPG)
+            //    - Continues numbering at `2 - 2026-10-07 to 08 - Street` for DSCF0002!
+            let res = await SDCardImportEngine().executeCopyImport(
+                groups: groups,
+                editingRoot: editingRoot,
+                finalRoot: finalRoot,
+                renameMode: .numberFirst,
+                zeroPadNumbers: false,
+                overlapResolutions: [groupID: .mergeIntoExisting(targetFolderURL: existingShoot)]
+            ) { _ in }
+
+            #expect(res.allSucceeded)
+            #expect(res.copiedFilesCount == 2)
+            #expect(res.skippedIdenticalCount == 2)
+
+            let extendedShoot = editingRoot.appendingPathComponent("2026-10-07 to 08 - Street", isDirectory: true)
+            let extendedJPEGs = editingRoot.appendingPathComponent("jpegs/2026-10-07 to 08 - Street", isDirectory: true)
+            let extendedFinal = finalRoot.appendingPathComponent("2026-10-07 to 08 - Street", isDirectory: true)
+
+            #expect(FileManager.default.fileExists(atPath: extendedShoot.appendingPathComponent("2 - 2026-10-07 to 08 - Street.RAF").path))
+            #expect(FileManager.default.fileExists(atPath: extendedJPEGs.appendingPathComponent("2 - 2026-10-07 to 08 - Street.JPG").path))
+            #expect(FileManager.default.fileExists(atPath: extendedFinal.appendingPathComponent("1 - 2026-10-07 - Street.JPG").path))
+        }
+    }
+
+    @MainActor
+    @Test func v33FilteredAutoAdvanceNeverSkipsHandlesEmptyFilterAndUndoRestoresFocus() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FujiCullTests-FilterAdv-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let editingRoot = root.appendingPathComponent("EDITING", isDirectory: true)
+        let shoot = editingRoot.appendingPathComponent("2026-10-01", isDirectory: true)
+        let jpegs = editingRoot.appendingPathComponent("jpegs/2026-10-01", isDirectory: true)
+        try FileManager.default.createDirectory(at: shoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: jpegs, withIntermediateDirectories: true)
+
+        for i in 1...4 {
+            try Data("r\(i)".utf8).write(to: shoot.appendingPathComponent("\(i) - 2026-10-01.RAF"))
+            try Data("j\(i)".utf8).write(to: jpegs.appendingPathComponent("\(i) - 2026-10-01.JPG"))
+        }
+
+        let suiteName = "FujiCullTest.v33FilterAdv.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let vm = CullingViewModel(bookmarkStore: BookmarkStore(defaults: defaults))
+        vm.autoAdvanceOnFlag = true
+        vm.setEditingRoot(editingRoot)
+        #expect(vm.pairs.count == 4)
+
+        let ids = vm.pairs.map(\.id)
+
+        // 1. Unreviewed filter + Auto-Advance ON: flagging #1 drops it out -> selects #2 (NOT #3!)
+        vm.setFilter(.unreviewed)
+        #expect(vm.selectedPairID == ids[0])
+        vm.stageFlag(.keepRAW)
+        #expect(vm.selectedPairID == ids[1])
+
+        // Flag #2 -> selects #3
+        vm.stageFlag(.keepJPEG)
+        #expect(vm.selectedPairID == ids[2])
+
+        // 2. Undo (`Cmd+Z`) brings #2 back into Unreviewed filter and focuses #2 WITHOUT resetting activeFilter!
+        vm.undoLastFlag()
+        #expect(vm.activeFilter == .unreviewed)
+        #expect(vm.selectedPairID == ids[1])
+
+        // 3. Auto-Advance OFF + Unreviewed filter: flagging #2 removes it -> selects #3 cleanly
+        vm.autoAdvanceOnFlag = false
+        vm.stageFlag(.discard)
+        #expect(vm.selectedPairID == ids[2])
+
+        // 4. Flag remaining two shots (#3 and #4) -> empty Unreviewed filter sets selectedPairID == nil!
+        vm.autoAdvanceOnFlag = true
+        vm.stageFlag(.keepRAW)
+        #expect(vm.selectedPairID == ids[3])
+        vm.stageFlag(.keepRAW)
+        #expect(vm.filteredPairs.isEmpty)
+        #expect(vm.selectedPairID == nil)
+
+        // 5. All filter + Auto-Advance ON: flagging index 0 stays in list -> advances +1 to index 1
+        vm.setFilter(.all)
+        #expect(vm.selectedPairID == ids[0])
+        vm.stageFlag(.keepBoth)
+        #expect(vm.selectedPairID == ids[1])
+
+        // 6. Keep RAW filter: clearing flag on index 0 removes it -> selects the next Keep RAW item cleanly!
+        vm.setFilter(.keepRAW)
+        let keepRAWIDs = vm.filteredPairs.map(\.id)
+        #expect(keepRAWIDs == [ids[2], ids[3]])
+        #expect(vm.selectedPairID == ids[2])
+        vm.clearCurrentFlag()
+        #expect(vm.selectedPairID == ids[3])
+    }
+
+    @MainActor
+    @Test func v33WorkspaceRefreshResyncsExternalChangesPrunesStaleStateAndPauseIsolatesDecodes() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FujiCullTests-Resync-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let editingRoot = root.appendingPathComponent("EDITING", isDirectory: true)
+        let shoot = editingRoot.appendingPathComponent("2026-10-01", isDirectory: true)
+        let jpegs = editingRoot.appendingPathComponent("jpegs/2026-10-01", isDirectory: true)
+        try FileManager.default.createDirectory(at: shoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: jpegs, withIntermediateDirectories: true)
+
+        let raw1 = shoot.appendingPathComponent("1 - 2026-10-01.RAF")
+        let jpg1 = jpegs.appendingPathComponent("1 - 2026-10-01.JPG")
+        let raw2 = shoot.appendingPathComponent("2 - 2026-10-01.RAF")
+        try Data("r1".utf8).write(to: raw1)
+        try Data("j1".utf8).write(to: jpg1)
+        try Data("r2".utf8).write(to: raw2)
+
+        let suiteName = "FujiCullTest.v33Resync.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let vm = CullingViewModel(bookmarkStore: BookmarkStore(defaults: defaults))
+        vm.autoAdvanceOnFlag = false
+        vm.setEditingRoot(editingRoot)
+        vm.selectSingleFolder(relativePath: "2026-10-01")
+
+        let pair1 = try #require(vm.pairs.first(where: { $0.baseName == "1 - 2026-10-01" }))
+        let pair2 = try #require(vm.pairs.first(where: { $0.baseName == "2 - 2026-10-01" }))
+        vm.selectPair(id: pair1.id)
+        vm.stageFlag(.keepRAW)
+        vm.selectPair(id: pair2.id)
+        vm.stageFlag(.discard)
+
+        // Simulate external Finder edits: delete pair2's RAW file and add a brand-new pair3!
+        try FileManager.default.removeItem(at: raw2)
+        try Data("r3".utf8).write(to: shoot.appendingPathComponent("3 - 2026-10-01.RAF"))
+
+        // Trigger Cmd+R full resync
+        await vm.refreshWorkspaceAndLibraryAsync()
+
+        #expect(vm.selectedFolderPaths == Set(["2026-10-01"]))
+        #expect(vm.pairs.map(\.baseName) == ["1 - 2026-10-01", "3 - 2026-10-01"])
+        #expect(vm.decisions[pair1.id] == .keepRAW)
+        #expect(vm.decisions[pair2.id] == nil) // pruned stale key for externally deleted photo!
+
+        // Verify .cull_state.json on disk pruned the deleted photo key too
+        let stateData = try Data(contentsOf: shoot.appendingPathComponent(".cull_state.json"))
+        let stateText = String(decoding: stateData, as: UTF8.self)
+        #expect(stateText.contains("1 - 2026-10-01"))
+        #expect(!stateText.contains("2 - 2026-10-01"))
+
+        // Verify ImageCachePipeline pause/resume batch-execution isolation
+        let pipeline = ImageCachePipeline()
+        await pipeline.pauseAllDecodingForBatchExecution()
+        var rejectedWhilePaused = false
+        do {
+            _ = try await pipeline.loadProxyImage(for: jpg1, role: .jpeg, lensCorrectionEnabled: false)
+        } catch is CancellationError {
+            rejectedWhilePaused = true
+        }
+        #expect(rejectedWhilePaused)
+        await pipeline.resumeDecodingAfterBatchExecution()
+
+        // Verify Importer groups maintain persistent UUIDs across description edits & splits
+        let importVM = SDCardImportViewModel(
+            editingRoot: editingRoot,
+            dayCutoffHour: 4,
+            imagePipeline: pipeline,
+            onDayCutoffChanged: { _ in }
+        )
+        let now = Date()
+        importVM.allScannedItems = [
+            ImportPhotoItem(id: "a", baseName: "DSCF0001", rawURL: raw1, jpegURL: jpg1, captureDate: now, hasEXIFDate: true, totalSizeBytes: 10),
+            ImportPhotoItem(id: "b", baseName: "DSCF0002", rawURL: raw1, jpegURL: jpg1, captureDate: now.addingTimeInterval(5), hasEXIFDate: true, totalSizeBytes: 10)
+        ]
+        importVM.selectedItemIDs = Set(["a", "b"])
+        importVM.rebuildDefaultGroupsFromSelection()
+        let originalGroupID = try #require(importVM.currentGroups.first?.id)
+        importVM.setDescription("My Trip", forGroupID: originalGroupID)
+        #expect(importVM.currentGroups.first?.id == originalGroupID)
+        #expect(importVM.currentGroups.first?.customDescription == "My Trip")
     }
 }

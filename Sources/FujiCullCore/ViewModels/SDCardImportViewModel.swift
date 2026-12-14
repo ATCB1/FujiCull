@@ -44,16 +44,24 @@ public final class SDCardImportViewModel: ObservableObject {
     @Published public var dayCutoffHour: Int
     @Published public var splitIndices: [Int] = []
     @Published public var groupDescriptions: [String] = [""]
-    @Published public var collapsedGroupIndices: Set<Int> = []
+    /// Stable persistent UUID per group so background thumbnail loads NEVER recreate a group's `TextField` mid-edit.
+    @Published public var groupIDs: [UUID] = [UUID()]
+    @Published public var collapsedGroupIDs: Set<UUID> = []
     @Published public var appendSuffixOnDifferentConflict: Bool = false
     @Published public var renameMode: ImportRenameMode
     @Published public var zeroPadNumbers: Bool
+
+    // MARK: - Step 2.5: Overlapping Date Detection Confirmation
+    @Published public var pendingOverlapMatches: [ImportOverlapMatch] = []
+    @Published public var overlapResolutions: [UUID: ImportOverlapChoice] = [:]
+    @Published public var showOverlapConfirmationSheet: Bool = false
 
     // MARK: - Step 3: Execution State
     @Published public var copyProgress: ImportCopyProgress?
     @Published public var importResult: ImportExecutionResult?
 
     @Published public var editingRoot: URL?
+    @Published public var finalRoot: URL?
     public let imagePipeline: ImageCachePipeline
     private let scanner: SDCardScanner
     private let importEngine: SDCardImportEngine
@@ -67,6 +75,7 @@ public final class SDCardImportViewModel: ObservableObject {
 
     public init(
         editingRoot: URL?,
+        finalRoot: URL? = nil,
         dayCutoffHour: Int,
         scrollSpanDays: Int = 3,
         thumbnailWidth: Double = 160,
@@ -80,6 +89,7 @@ public final class SDCardImportViewModel: ObservableObject {
         onThumbnailWidthChanged: @escaping (Double) -> Void = { _ in }
     ) {
         self.editingRoot = editingRoot
+        self.finalRoot = finalRoot
         self.dayCutoffHour = dayCutoffHour
         self.scrollSpanDays = min(max(scrollSpanDays, 1), 30)
         self.thumbnailWidth = min(max(thumbnailWidth, 100), 320)
@@ -99,6 +109,17 @@ public final class SDCardImportViewModel: ObservableObject {
 
     public func refreshDetectedCards() {
         detectedCards = scanner.detectRemovableDCIMVolumes()
+    }
+
+    /// Invoked on `⌘R` when the Importer window is key: refreshes mounted SD cards and rescans active source.
+    public func refreshMountedCardsAndActiveSource() {
+        guard step != .importing else { return }
+        refreshDetectedCards()
+        if let activeURL = selectedSourceURL,
+           let name = selectedSourceName,
+           FileManager.default.fileExists(atPath: activeURL.path) {
+            startScan(url: activeURL, displayName: name)
+        }
     }
 
     public func selectSDCard(_ card: DetectedSDCard) {
@@ -369,9 +390,11 @@ public final class SDCardImportViewModel: ObservableObject {
     public func rebuildDefaultGroupsFromSelection() {
         let selected = selectedItemsChronological
         let defaults = ImportGroupingEngine.defaultSplitIndices(for: selected, cutoffHour: dayCutoffHour)
+        let groupCount = defaults.count + 1
         splitIndices = defaults
-        groupDescriptions = Array(repeating: "", count: defaults.count + 1)
-        collapsedGroupIndices.removeAll()
+        groupDescriptions = Array(repeating: "", count: groupCount)
+        groupIDs = (0..<groupCount).map { _ in UUID() }
+        collapsedGroupIDs.removeAll()
     }
 
     public var currentGroups: [ImportGroupSection] {
@@ -379,24 +402,37 @@ public final class SDCardImportViewModel: ObservableObject {
             items: selectedItemsChronological,
             splitIndices: splitIndices,
             descriptions: groupDescriptions,
+            groupIDs: groupIDs,
             cutoffHour: dayCutoffHour
         )
     }
 
-    public func toggleGroupCollapsed(_ groupIndex: Int) {
-        if collapsedGroupIndices.contains(groupIndex) {
-            collapsedGroupIndices.remove(groupIndex)
+    public func toggleGroupCollapsed(_ groupID: UUID) {
+        if collapsedGroupIDs.contains(groupID) {
+            collapsedGroupIDs.remove(groupID)
         } else {
-            collapsedGroupIndices.insert(groupIndex)
+            collapsedGroupIDs.insert(groupID)
         }
     }
 
     public func collapseAllGroups() {
-        collapsedGroupIndices = Set(currentGroups.map(\.groupIndex))
+        collapsedGroupIDs = Set(currentGroups.map(\.id))
     }
 
     public func expandAllGroups() {
-        collapsedGroupIndices.removeAll()
+        collapsedGroupIDs.removeAll()
+    }
+
+    public func description(forGroupID groupID: UUID) -> String {
+        guard let idx = groupIDs.firstIndex(of: groupID), idx < groupDescriptions.count else {
+            return ""
+        }
+        return groupDescriptions[idx]
+    }
+
+    public func setDescription(_ text: String, forGroupID groupID: UUID) {
+        guard let idx = groupIDs.firstIndex(of: groupID) else { return }
+        setDescription(text, forGroupIndex: idx)
     }
 
     public func setDescription(_ text: String, forGroupIndex groupIndex: Int) {
@@ -415,7 +451,9 @@ public final class SDCardImportViewModel: ObservableObject {
         splitIndices.insert(globalItemIndex, at: insertPos)
         let descPos = min(insertPos + 1, groupDescriptions.count)
         groupDescriptions.insert("", at: descPos)
-        collapsedGroupIndices.removeAll()
+        let idPos = min(insertPos + 1, groupIDs.count)
+        groupIDs.insert(UUID(), at: idPos)
+        collapsedGroupIDs.removeAll()
     }
 
     public func mergeSeparator(at separatorIndex: Int) {
@@ -432,7 +470,11 @@ public final class SDCardImportViewModel: ObservableObject {
                 groupDescriptions[upperIdx] = lowerDesc
             }
         }
-        collapsedGroupIndices.removeAll()
+        if groupIDs.indices.contains(lowerIdx) {
+            let removedID = groupIDs.remove(at: lowerIdx)
+            collapsedGroupIDs.remove(removedID)
+        }
+        collapsedGroupIDs.removeAll()
     }
 
     public func moveSeparator(at separatorIndex: Int, toGlobalIndex proposedIndex: Int) {
@@ -453,9 +495,41 @@ public final class SDCardImportViewModel: ObservableObject {
         moveSeparator(at: separatorIndex, toGlobalIndex: splitIndices[separatorIndex] + delta)
     }
 
-    // MARK: - Step 3: Safe Copy-Only Execution into EDITING/<folder> + EDITING/jpegs/<folder>
+    // MARK: - Step 2.5 & 3: Overlap Check + Safe Copy-Only Execution into EDITING/<folder> + EDITING/jpegs/<folder>
 
-    public func startCopyImport() {
+    /// Checks every staged import group against existing shoot folders in `EDITING/`.
+    /// If any date ranges overlap, presents the Overlapping Dates Detected confirmation sheet before copying;
+    /// otherwise proceeds immediately with copy-only import.
+    public func requestStartCopyImport() {
+        guard let editingRoot else { return }
+        let groups = currentGroups
+        guard !groups.isEmpty else { return }
+
+        let overlaps = ImportOverlapDetector.detectOverlaps(groups: groups, editingRoot: editingRoot)
+        if !overlaps.isEmpty {
+            pendingOverlapMatches = overlaps
+            var defaults: [UUID: ImportOverlapChoice] = [:]
+            for match in overlaps {
+                if let firstExisting = match.overlappingExistingFolders.first {
+                    defaults[match.group.id] = .mergeIntoExisting(targetFolderURL: firstExisting.url)
+                } else {
+                    defaults[match.group.id] = .createSeparateFolder
+                }
+            }
+            overlapResolutions = defaults
+            showOverlapConfirmationSheet = true
+            return
+        }
+
+        startCopyImport(overlapResolutions: [:])
+    }
+
+    public func confirmOverlapsAndStartImport() {
+        showOverlapConfirmationSheet = false
+        startCopyImport(overlapResolutions: overlapResolutions)
+    }
+
+    public func startCopyImport(overlapResolutions resolutions: [UUID: ImportOverlapChoice] = [:]) {
         guard let editingRoot else { return }
         let groups = currentGroups
         guard !groups.isEmpty else { return }
@@ -473,14 +547,17 @@ public final class SDCardImportViewModel: ObservableObject {
         let suffixFlag = appendSuffixOnDifferentConflict
         let mode = renameMode
         let pad = zeroPadNumbers
+        let finalRootSnapshot = finalRoot
 
         Task { [weak self] in
             let result = await engine.executeCopyImport(
                 groups: groups,
                 editingRoot: editingRoot,
+                finalRoot: finalRootSnapshot,
                 renameMode: mode,
                 zeroPadNumbers: pad,
-                appendSuffixOnDifferentConflict: suffixFlag
+                appendSuffixOnDifferentConflict: suffixFlag,
+                overlapResolutions: resolutions
             ) { [weak self] progress in
                 Task { @MainActor [weak self] in
                     self?.copyProgress = progress

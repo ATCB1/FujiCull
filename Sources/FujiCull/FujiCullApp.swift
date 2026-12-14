@@ -72,8 +72,15 @@ struct FujiCullApp: App {
 
                 Divider()
 
-                Button("Rescan Editing Workspace") {
-                    viewModel.rescanCurrentFolder()
+                Button("Refresh Folders & Library") {
+                    if NSApp?.keyWindow?.title == "Import from SD Card" {
+                        NotificationCenter.default.post(
+                            name: Notification.Name("FujiCullRefreshImporterWindow"),
+                            object: nil
+                        )
+                    } else {
+                        viewModel.refreshWorkspaceAndLibrary()
+                    }
                 }
                 .keyboardShortcut("r", modifiers: [.command])
 
@@ -121,6 +128,7 @@ struct FujiCullApp: App {
         Window("Import from SD Card", id: MainContentView.importerWindowID) {
             SDCardImportSheet(
                 editingRoot: viewModel.editingRoot,
+                finalRoot: viewModel.finalRoot,
                 dayCutoffHour: viewModel.importDayCutoffHour,
                 scrollSpanDays: viewModel.importScrollSpanDays,
                 thumbnailWidth: viewModel.importThumbnailWidth,

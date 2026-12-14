@@ -184,6 +184,30 @@ public struct ImportNamingEngine: Sendable {
         return nil
     }
 
+    /// Returns true if at least one image stem in the folder follows FujiCull's chronological auto-naming pattern
+    /// (`<num> - <folderName>` or `<folderName> - <num>`).
+    public static func matchesAutoNamingPattern(stems: [String], folderName: String) -> Bool {
+        let strippedFolder = PathMirrorService.strippingPassSuffix(fromFolderName: folderName)
+        return stems.contains { stem in
+            let trimmed = stem.trimmingCharacters(in: .whitespaces)
+            if trimmed.range(of: #"^\d+\s*-\s*"#, options: .regularExpression) != nil {
+                let rest = trimmed.replacingOccurrences(of: #"^\d+\s*-\s*"#, with: "", options: .regularExpression)
+                if rest.caseInsensitiveCompare(folderName) == .orderedSame
+                    || rest.caseInsensitiveCompare(strippedFolder) == .orderedSame {
+                    return true
+                }
+            }
+            if trimmed.range(of: #"\s*-\s*\d+$"#, options: .regularExpression) != nil {
+                let prefix = trimmed.replacingOccurrences(of: #"\s*-\s*\d+$"#, with: "", options: .regularExpression)
+                if prefix.caseInsensitiveCompare(folderName) == .orderedSame
+                    || prefix.caseInsensitiveCompare(strippedFolder) == .orderedSame {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
     /// Formats the target base filename (without extension) for one imported pair.
     public static func formattedBaseName(
         sequenceNumber: Int,
@@ -407,11 +431,13 @@ public struct ImportGroupingEngine: Sendable {
         return cleaned
     }
 
-    /// Builds resolved `ImportGroupSection` models from a sorted item array, split boundary indices, and custom descriptions.
+    /// Builds resolved `ImportGroupSection` models from a sorted item array, split boundary indices,
+    /// persistent group UUIDs, and custom descriptions, using compact multi-day date range formatting.
     public static func buildGroups(
         items: [ImportPhotoItem],
         splitIndices: [Int],
         descriptions: [String],
+        groupIDs: [UUID] = [],
         cutoffHour: Int,
         calendar: Calendar = .current
     ) -> [ImportGroupSection] {
@@ -430,15 +456,19 @@ public struct ImportGroupingEngine: Sendable {
             let slice = Array(items[range])
             let firstDay = shootingDayString(for: slice[0].captureDate, cutoffHour: cutoffHour, calendar: calendar)
             let lastDay = shootingDayString(for: slice[slice.count - 1].captureDate, cutoffHour: cutoffHour, calendar: calendar)
-            let dateLabel = (firstDay == lastDay) ? firstDay : "\(firstDay) to \(lastDay)"
+            let dateLabel = ShootDateRangeFormatter.format(startDayKey: firstDay, endDayKey: lastDay)
             let rawDesc = groupIndex < descriptions.count ? descriptions[groupIndex] : ""
             let sanitized = sanitizeFolderDescription(rawDesc)
             let folderName = sanitized.isEmpty ? dateLabel : "\(dateLabel) - \(sanitized)"
+            let persistentID = groupIndex < groupIDs.count ? groupIDs[groupIndex] : UUID()
 
             return ImportGroupSection(
+                id: persistentID,
                 groupIndex: groupIndex,
                 startIndex: range.lowerBound,
                 endIndex: range.upperBound,
+                startDayKey: min(firstDay, lastDay),
+                endDayKey: max(firstDay, lastDay),
                 items: slice,
                 dateRangeLabel: dateLabel,
                 customDescription: rawDesc,
@@ -449,14 +479,41 @@ public struct ImportGroupingEngine: Sendable {
 }
 
 public struct ImportGroupSection: Identifiable, Hashable, Sendable {
-    public var id: Int { groupIndex }
+    /// Persistent UUID so SwiftUI never destroys or rebuilds a group's description `TextField` mid-edit.
+    public let id: UUID
     public let groupIndex: Int
     public let startIndex: Int
     public let endIndex: Int
+    public let startDayKey: String
+    public let endDayKey: String
     public let items: [ImportPhotoItem]
     public let dateRangeLabel: String
     public let customDescription: String
     public let computedFolderName: String
+
+    public init(
+        id: UUID = UUID(),
+        groupIndex: Int,
+        startIndex: Int,
+        endIndex: Int,
+        startDayKey: String = "",
+        endDayKey: String = "",
+        items: [ImportPhotoItem],
+        dateRangeLabel: String,
+        customDescription: String,
+        computedFolderName: String
+    ) {
+        self.id = id
+        self.groupIndex = groupIndex
+        self.startIndex = startIndex
+        self.endIndex = endIndex
+        self.startDayKey = startDayKey
+        self.endDayKey = endDayKey
+        self.items = items
+        self.dateRangeLabel = dateRangeLabel
+        self.customDescription = customDescription
+        self.computedFolderName = computedFolderName
+    }
 
     public var totalFileCount: Int {
         items.reduce(0) { $0 + $1.allSourceURLs.count }
@@ -502,5 +559,72 @@ public struct ImportExecutionResult: Sendable {
 
     public var allSucceeded: Bool {
         failures.isEmpty && skippedConflictCount == 0
+    }
+}
+
+/// Represents an import group whose date range overlaps one or more existing shoot folders in `EDITING/`.
+public struct ImportOverlapMatch: Identifiable, Hashable, Sendable {
+    public var id: UUID { group.id }
+    public let group: ImportGroupSection
+    public let overlappingExistingFolders: [ShootFolderSummary]
+
+    public init(group: ImportGroupSection, overlappingExistingFolders: [ShootFolderSummary]) {
+        self.group = group
+        self.overlappingExistingFolders = overlappingExistingFolders
+    }
+}
+
+/// Per-group user choice when an import group overlaps an existing shoot folder's date range.
+public enum ImportOverlapChoice: Hashable, Sendable {
+    case mergeIntoExisting(targetFolderURL: URL)
+    case createSeparateFolder
+}
+
+/// Detects date-range overlaps between staged SD card import groups and existing `EDITING/` shoot folders.
+public struct ImportOverlapDetector: Sendable {
+    public init() {}
+
+    public static func detectOverlaps(
+        groups: [ImportGroupSection],
+        editingRoot: URL,
+        scanner: FolderScanner = FolderScanner()
+    ) -> [ImportOverlapMatch] {
+        let existingSummaries = scanner.listCandidateShootFolderSummaries(inside: editingRoot)
+        guard !existingSummaries.isEmpty else { return [] }
+
+        let parsedExisting: [(summary: ShootFolderSummary, parsed: ParsedShootFolderName)] = existingSummaries.compactMap { summary in
+            guard let parsed = ShootDateRangeFormatter.parse(folderName: summary.url.lastPathComponent) else {
+                return nil
+            }
+            return (summary, parsed)
+        }
+        guard !parsedExisting.isEmpty else { return [] }
+
+        var matches: [ImportOverlapMatch] = []
+        for group in groups {
+            let startKey = group.startDayKey.isEmpty
+                ? (ShootDateRangeFormatter.parse(folderName: group.dateRangeLabel)?.startDayKey ?? "")
+                : group.startDayKey
+            let endKey = group.endDayKey.isEmpty
+                ? (ShootDateRangeFormatter.parse(folderName: group.dateRangeLabel)?.endDayKey ?? startKey)
+                : group.endDayKey
+            guard !startKey.isEmpty, !endKey.isEmpty else { continue }
+
+            let overlapping = parsedExisting
+                .filter { entry in
+                    ShootDateRangeFormatter.rangesOverlap(
+                        startA: startKey,
+                        endA: endKey,
+                        startB: entry.parsed.startDayKey,
+                        endB: entry.parsed.endDayKey
+                    )
+                }
+                .map(\.summary)
+
+            if !overlapping.isEmpty {
+                matches.append(ImportOverlapMatch(group: group, overlappingExistingFolders: overlapping))
+            }
+        }
+        return matches
     }
 }

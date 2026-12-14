@@ -224,29 +224,14 @@ public struct FinalLibraryView: View {
                 .labelsHidden()
                 .frame(width: 122)
 
-                // Inline Custom Date Range Pickers when Custom Range is active
+                // Shared Fluid Custom Calendar + Backspace-Editable Start/End Date Range Control
                 if libraryVM.datePreset == .customRange {
-                    HStack(spacing: 6) {
-                        DatePicker(
-                            "From",
-                            selection: $libraryVM.customStartDate,
-                            displayedComponents: .date
-                        )
-                        .labelsHidden()
-                        .datePickerStyle(.compact)
-
-                        Text("→")
-                            .font(.system(size: 11))
-                            .foregroundStyle(CullTheme.mutedText)
-
-                        DatePicker(
-                            "To",
-                            selection: $libraryVM.customEndDate,
-                            displayedComponents: .date
-                        )
-                        .labelsHidden()
-                        .datePickerStyle(.compact)
-                    }
+                    EditableDateRangeControl(
+                        startDate: $libraryVM.customStartDate,
+                        endDate: $libraryVM.customEndDate,
+                        photoCountByDayKey: libraryVM.photoCountByDayKey,
+                        appearanceMode: mainVM.appearanceMode
+                    )
                 }
 
                 // Search input
@@ -258,9 +243,16 @@ public struct FinalLibraryView: View {
                         .textFieldStyle(.plain)
                         .font(.system(size: 11))
                         .frame(width: 155)
+                        .onSubmit {
+                            mainVM.resignTextInputFocus()
+                        }
+                        .onExitCommand {
+                            mainVM.resignTextInputFocus()
+                        }
                     if !libraryVM.searchQuery.isEmpty {
                         Button {
                             libraryVM.searchQuery = ""
+                            mainVM.resignTextInputFocus()
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 10))
@@ -351,25 +343,34 @@ public struct FinalLibraryView: View {
                 .buttonStyle(.plain)
                 .help("Toggle Bottom Filmstrip (B)")
 
-                // Refresh Library
+                // Refresh Library & Workspace (⌘R)
                 Button {
-                    libraryVM.refresh(finalRoot: mainVM.finalRoot)
+                    mainVM.refreshWorkspaceAndLibrary()
                 } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(CullTheme.secondaryText)
-                        .frame(width: 26, height: 26)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(CullTheme.elevatedSurface)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .stroke(CullTheme.hairlineBorder, lineWidth: 1)
-                                )
-                        )
+                    Group {
+                        if libraryVM.isScanning || mainVM.isRefreshingWorkspace {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(CullTheme.secondaryText)
+                        }
+                    }
+                    .frame(width: 26, height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(CullTheme.elevatedSurface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                            )
+                    )
                 }
                 .buttonStyle(.plain)
-                .help("Rescan Final Photo Library")
+                .disabled(libraryVM.isScanning || mainVM.isRefreshingWorkspace)
+                .help("Refresh Folders & Library (⌘R)")
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)

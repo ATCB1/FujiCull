@@ -210,6 +210,7 @@ public struct FilmstripView: View {
                             )
                             .id(pair.id)
                             .onTapGesture {
+                                viewModel.resignTextInputFocus()
                                 viewModel.selectPair(id: pair.id)
                             }
                         }
@@ -221,6 +222,12 @@ public struct FilmstripView: View {
                     guard let newID else { return }
                     withAnimation(.easeOut(duration: 0.16)) {
                         proxy.scrollTo(newID, anchor: .center)
+                    }
+                }
+                .onChange(of: viewModel.filteredPairs.count) { _, _ in
+                    guard let currentID = viewModel.selectedPairID else { return }
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        proxy.scrollTo(currentID, anchor: .center)
                     }
                 }
                 .onAppear {

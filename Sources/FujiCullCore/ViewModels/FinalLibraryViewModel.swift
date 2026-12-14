@@ -106,6 +106,15 @@ public final class FinalLibraryViewModel: ObservableObject {
         allItems.reduce(into: 0) { if $1.isMisc { $0 += 1 } }
     }
 
+    /// Map of calendar day key (`YYYY-MM-DD`) to count of photos in the Final Library (for calendar photo dots).
+    public var photoCountByDayKey: [String: Int] {
+        var counts: [String: Int] = [:]
+        for item in allItems {
+            counts[item.dayKey, default: 0] += 1
+        }
+        return counts
+    }
+
     public var filteredItems: [LibraryPhotoItem] {
         let cal = Calendar.current
         let now = Date()

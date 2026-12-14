@@ -10,6 +10,13 @@ import Foundation
 /// - For `Keep JPEG Misc` files `> 4.0 MB`, verifies the compressed file exists before trashing the source JPEG.
 /// - Removes `.cull_state.json` ONLY when all staged operations succeed without errors or skips.
 public struct BatchExecutionEngine: Sendable {
+    /// Dedicated background file-operations queue isolated from Swift's cooperative pool and RAW decode workers
+    /// so Review & Execute never freezes or contends with image decoding.
+    public static let fileOperationsQueue = DispatchQueue(
+        label: "com.fujicull.file-ops",
+        qos: .userInitiated
+    )
+
     private let statePersistence: CullStatePersistence
     private let jpegCompressor: JPEGCompressionService
     private let rawDecoder: RawImageDecoder
@@ -362,8 +369,10 @@ public struct BatchExecutionEngine: Sendable {
         let decoder = self.rawDecoder
         let miscMaxBytes = Int64(round(miscMaxFileSizeMB * 1024.0 * 1024.0))
 
-        return await Task.detached(priority: .userInitiated) { () -> BatchExecutionResult in
-            let fm = FileManager.default
+        return await withCheckedContinuation { continuation in
+            Self.fileOperationsQueue.async {
+                let result = autoreleasepool { () -> BatchExecutionResult in
+                    let fm = FileManager.default
 
             if plan.hasBlockingErrors {
                 let failures = plan.blockingErrors.map {
@@ -795,11 +804,14 @@ public struct BatchExecutionEngine: Sendable {
                 failures: failures,
                 incompletePairIDs: incompletePairIDs,
                 stateFileRemoved: stateRemoved,
-                renamedShootFolderURL: renamedFolderURL,
-                deletedEmptyShootFolder: deletedEmptyFolder,
-                folderPostActionNote: folderPostNote
-            )
-        }.value
+                        renamedShootFolderURL: renamedFolderURL,
+                        deletedEmptyShootFolder: deletedEmptyFolder,
+                        folderPostActionNote: folderPostNote
+                    )
+                }
+                continuation.resume(returning: result)
+            }
+        }
     }
 
     /// Generates a safe non-colliding filename by appending `_1`, `_2`, ... before the file extension.

@@ -44,6 +44,9 @@ public struct MainContentView: View {
             VStack(spacing: 0) {
                 if !hideChrome {
                     TopToolbarView(viewModel: viewModel)
+                        .simultaneousGesture(TapGesture().onEnded {
+                            viewModel.resignTextInputFocus()
+                        })
                 }
 
                 if viewModel.isLibraryMode {
@@ -89,7 +92,9 @@ public struct MainContentView: View {
                                             isMirrorEnabled: viewModel.isMirrorZoomPanEnabled,
                                             onRAWTransformChange: { viewModel.updateRAWTransform($0) },
                                             onJPEGTransformChange: { viewModel.updateJPEGTransform($0) },
-                                            onFitScaleMeasured: { viewModel.activeFitScale = $0 }
+                                            onFitScaleMeasured: { viewModel.activeFitScale = $0 },
+                                            onRetryRAWDecode: { viewModel.retryCurrentRAWDecode() },
+                                            onRetryJPEGDecode: { viewModel.retryCurrentJPEGDecode() }
                                         )
                                     } else {
                                         emptyStateView
@@ -116,6 +121,9 @@ public struct MainContentView: View {
                             // Collapsible Bottom Filmstrip (hidden while Gallery View or Full-Screen chrome-hide is active)
                             if !hideChrome && !viewModel.isGalleryMode && !viewModel.pairs.isEmpty {
                                 FilmstripView(viewModel: viewModel)
+                                    .simultaneousGesture(TapGesture().onEnded {
+                                        viewModel.resignTextInputFocus()
+                                    })
                             }
                         }
                     }
@@ -268,6 +276,46 @@ public struct MainContentView: View {
         }
         .sheet(isPresented: $viewModel.showSettingsSheet) {
             SettingsSheet(viewModel: viewModel)
+        }
+        .sheet(item: $viewModel.renameTargetSummary) { summary in
+            if let editingRoot = viewModel.editingRoot {
+                RenameShootFolderSheet(
+                    summary: summary,
+                    editingRoot: editingRoot,
+                    finalRoot: viewModel.finalRoot,
+                    renameMode: viewModel.importRenameMode,
+                    zeroPadNumbers: viewModel.importZeroPadNumbers,
+                    defaultRenameFilesInside: viewModel.renameTargetUsesAutoNaming,
+                    appearanceMode: viewModel.appearanceMode,
+                    onConfirmRename: { newName, renameFiles in
+                        await viewModel.performRenameShootFolder(
+                            summary,
+                            newFolderName: newName,
+                            renameFilesInside: renameFiles
+                        )
+                    }
+                )
+            }
+        }
+        .sheet(isPresented: $viewModel.showMergeFoldersSheet) {
+            if let editingRoot = viewModel.editingRoot {
+                MergeShootFoldersSheet(
+                    sourceSummaries: viewModel.mergeTargetSummaries,
+                    suggestedDateRange: viewModel.mergeSuggestedDateRange,
+                    editingRoot: editingRoot,
+                    finalRoot: viewModel.finalRoot,
+                    renameMode: viewModel.importRenameMode,
+                    zeroPadNumbers: viewModel.importZeroPadNumbers,
+                    appearanceMode: viewModel.appearanceMode,
+                    onConfirmMerge: { mergedName, renumber in
+                        await viewModel.performMergeShootFolders(
+                            viewModel.mergeTargetSummaries,
+                            mergedFolderName: mergedName,
+                            renumberChronologically: renumber
+                        )
+                    }
+                )
+            }
         }
         .alert(
             "Notice",

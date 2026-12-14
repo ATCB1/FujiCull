@@ -29,6 +29,8 @@ public struct ViewerCanvasView: View {
     public let onRAWTransformChange: (ViewportTransform) -> Void
     public let onJPEGTransformChange: (ViewportTransform) -> Void
     public let onFitScaleMeasured: (CGFloat) -> Void
+    public let onRetryRAWDecode: (() -> Void)?
+    public let onRetryJPEGDecode: (() -> Void)?
 
     public init(
         pair: PhotoPair,
@@ -52,7 +54,9 @@ public struct ViewerCanvasView: View {
         isMirrorEnabled: Bool,
         onRAWTransformChange: @escaping (ViewportTransform) -> Void,
         onJPEGTransformChange: @escaping (ViewportTransform) -> Void,
-        onFitScaleMeasured: @escaping (CGFloat) -> Void
+        onFitScaleMeasured: @escaping (CGFloat) -> Void,
+        onRetryRAWDecode: (() -> Void)? = nil,
+        onRetryJPEGDecode: (() -> Void)? = nil
     ) {
         self.pair = pair
         self.viewerMode = viewerMode
@@ -76,6 +80,8 @@ public struct ViewerCanvasView: View {
         self.onRAWTransformChange = onRAWTransformChange
         self.onJPEGTransformChange = onJPEGTransformChange
         self.onFitScaleMeasured = onFitScaleMeasured
+        self.onRetryRAWDecode = onRetryRAWDecode
+        self.onRetryJPEGDecode = onRetryJPEGDecode
     }
 
     public var body: some View {
@@ -141,8 +147,12 @@ public struct ViewerCanvasView: View {
 
             if !hasFile {
                 missingFilePlaceholder(role: role)
-            } else if let errorMessage {
-                decodeErrorPlaceholder(role: role, message: errorMessage)
+            } else if let errorMessage, decoded == nil {
+                decodeErrorPlaceholder(
+                    role: role,
+                    message: errorMessage,
+                    onRetry: role == .raw ? onRetryRAWDecode : onRetryJPEGDecode
+                )
             } else {
                 PhotoViewportRepresentable(
                     content: .single(decoded: decoded),
@@ -154,6 +164,13 @@ public struct ViewerCanvasView: View {
 
                 if decoded == nil && isLoading {
                     loadingOverlay(label: role == .raw ? "Decoding RAW…" : "Loading JPEG…")
+                }
+
+                if let errorMessage, decoded?.isFallbackEmbeddedPreview == true {
+                    fallbackPreviewBanner(
+                        message: errorMessage,
+                        onRetry: role == .raw ? onRetryRAWDecode : onRetryJPEGDecode
+                    )
                 }
             }
 
@@ -328,6 +345,10 @@ public struct ViewerCanvasView: View {
 
                 if (rawDecoded == nil && isLoadingRAW) || (jpegDecoded == nil && isLoadingJPEG) {
                     loadingOverlay(label: rawDecoded == nil ? "Decoding RAW…" : "Loading JPEG…")
+                } else if let rawError, rawDecoded == nil || rawDecoded?.isFallbackEmbeddedPreview == true {
+                    fallbackPreviewBanner(message: rawError, onRetry: onRetryRAWDecode)
+                } else if let jpegError, jpegDecoded == nil {
+                    fallbackPreviewBanner(message: jpegError, onRetry: onRetryJPEGDecode)
                 }
 
                 if splitOrientation == .horizontal {
@@ -391,6 +412,9 @@ public struct ViewerCanvasView: View {
             return "Loading 1:1…"
         }
         if role == .raw, let decoded {
+            if decoded.isFallbackEmbeddedPreview {
+                return "Embedded Preview (Fallback)"
+            }
             if !decoded.isLensCorrectionSupported {
                 return "No embedded profile"
             }
@@ -488,11 +512,57 @@ public struct ViewerCanvasView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func decodeErrorPlaceholder(role: ImageRole, message: String) -> some View {
-        VStack(spacing: 8) {
+    private func fallbackPreviewBanner(message: String, onRetry: (() -> Void)?) -> some View {
+        VStack {
+            Spacer()
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(CullFlag.keepBoth.badgeColor)
+                Text(message)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.92))
+                    .lineLimit(2)
+                if let onRetry {
+                    Button("Retry Decode", action: onRetry)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Color(white: 0.28))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .stroke(Color.white.opacity(0.28), lineWidth: 0.75)
+                                )
+                        )
+                        .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color(white: 0.10, opacity: 0.88))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(CullFlag.keepBoth.badgeColor.opacity(0.55), lineWidth: 1)
+                    )
+            )
+            .padding(12)
+        }
+    }
+
+    private func decodeErrorPlaceholder(
+        role: ImageRole,
+        message: String,
+        onRetry: (() -> Void)?
+    ) -> some View {
+        VStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle")
                 .font(.system(size: 24, weight: .light))
-                .foregroundStyle(CullTheme.secondaryText)
+                .foregroundStyle(CullFlag.keepBoth.badgeColor)
             Text("Could not decode \(role.cornerLabel)")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(CullTheme.primaryText)
@@ -500,7 +570,11 @@ public struct ViewerCanvasView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(CullTheme.secondaryText)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 320)
+                .frame(maxWidth: 340)
+            if let onRetry {
+                Button("Retry Decode", action: onRetry)
+                    .controlSize(.small)
+            }
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)

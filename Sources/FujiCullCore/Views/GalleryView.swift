@@ -106,6 +106,12 @@ public struct GalleryView: View {
                                     proxy.scrollTo(newID, anchor: .center)
                                 }
                             }
+                            .onChange(of: viewModel.filteredPairs.count) { _, _ in
+                                guard let currentID = viewModel.selectedPairID else { return }
+                                withAnimation(.easeOut(duration: 0.14)) {
+                                    proxy.scrollTo(currentID, anchor: .center)
+                                }
+                            }
                         }
                     }
                 }
@@ -229,12 +235,15 @@ public struct GalleryView: View {
             thumbnailHeight: CGFloat(thumbnailWidth) * 0.70,
             imagePipeline: viewModel.imagePipeline,
             onSelect: {
+                viewModel.resignTextInputFocus()
                 viewModel.selectPair(id: item.pair.id)
             },
             onOpenInViewer: {
+                viewModel.resignTextInputFocus()
                 viewModel.openPairInDetailedViewer(id: item.pair.id)
             },
             onToggleBurstCollapse: {
+                viewModel.resignTextInputFocus()
                 if let burst = item.burstGroup {
                     viewModel.toggleBurstCollapsed(burst.id)
                 }

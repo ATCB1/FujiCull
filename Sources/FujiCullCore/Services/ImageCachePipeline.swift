@@ -2,11 +2,30 @@ import AppKit
 import CoreGraphics
 import Foundation
 
+public struct FileFingerprint: Hashable, Sendable {
+    public let fileSize: Int64
+    public let modificationTimeMs: Int64
+
+    public static func current(for url: URL) -> FileFingerprint? {
+        let canonical = url.standardizedFileURL.path
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: canonical) else {
+            return nil
+        }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let mod = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return FileFingerprint(fileSize: size, modificationTimeMs: Int64(mod * 1000))
+    }
+}
+
 private final class DecodedPhotoBox: @unchecked Sendable {
     let decoded: DecodedPhotoImage
+    let path: String
+    let fingerprint: FileFingerprint?
 
-    init(_ decoded: DecodedPhotoImage) {
+    init(_ decoded: DecodedPhotoImage, path: String, fingerprint: FileFingerprint?) {
         self.decoded = decoded
+        self.path = path
+        self.fingerprint = fingerprint
     }
 
     var estimatedByteCost: Int {
@@ -16,9 +35,13 @@ private final class DecodedPhotoBox: @unchecked Sendable {
 
 private final class CGImageBox: @unchecked Sendable {
     let image: CGImage
+    let path: String
+    let fingerprint: FileFingerprint?
 
-    init(_ image: CGImage) {
+    init(_ image: CGImage, path: String, fingerprint: FileFingerprint?) {
         self.image = image
+        self.path = path
+        self.fingerprint = fingerprint
     }
 
     var estimatedByteCost: Int {
@@ -28,6 +51,10 @@ private final class CGImageBox: @unchecked Sendable {
 
 private final class ThreadSafeDecodedCache: @unchecked Sendable {
     private let cache = NSCache<NSString, DecodedPhotoBox>()
+    private let lock = NSLock()
+    /// Tracks keys by canonical file path so selective invalidation (on Cmd+R or Rename/Merge) is O(changed files).
+    private var keysByPath: [String: Set<String>] = [:]
+    private var fingerprintByPath: [String: FileFingerprint?] = [:]
 
     init(countLimit: Int, totalCostLimit: Int) {
         cache.countLimit = countLimit
@@ -38,18 +65,81 @@ private final class ThreadSafeDecodedCache: @unchecked Sendable {
         cache.object(forKey: key as NSString)?.decoded
     }
 
-    func insert(_ decoded: DecodedPhotoImage, forKey key: String) {
-        let box = DecodedPhotoBox(decoded)
+    func insert(_ decoded: DecodedPhotoImage, forKey key: String, url: URL) {
+        let canonicalPath = url.standardizedFileURL.path
+        let fp = FileFingerprint.current(for: url)
+        let box = DecodedPhotoBox(decoded, path: canonicalPath, fingerprint: fp)
         cache.setObject(box, forKey: key as NSString, cost: box.estimatedByteCost)
+
+        lock.lock()
+        keysByPath[canonicalPath, default: []].insert(key)
+        fingerprintByPath[canonicalPath] = fp
+        lock.unlock()
+    }
+
+    func removeEntries(forPath canonicalPath: String) {
+        lock.lock()
+        let keys = keysByPath.removeValue(forKey: canonicalPath) ?? []
+        fingerprintByPath.removeValue(forKey: canonicalPath)
+        lock.unlock()
+
+        for key in keys {
+            cache.removeObject(forKey: key as NSString)
+        }
+    }
+
+    func removeEntries(matchingPathPrefix prefix: String) {
+        lock.lock()
+        let matchingPaths = keysByPath.keys.filter { $0.hasPrefix(prefix) }
+        var keysToRemove: [String] = []
+        for path in matchingPaths {
+            if let keys = keysByPath.removeValue(forKey: path) {
+                keysToRemove.append(contentsOf: keys)
+            }
+            fingerprintByPath.removeValue(forKey: path)
+        }
+        lock.unlock()
+
+        for key in keysToRemove {
+            cache.removeObject(forKey: key as NSString)
+        }
+    }
+
+    /// Inspects every tracked cached file path on disk and evicts ONLY entries whose file was modified or removed.
+    @discardableResult
+    func invalidateStaleEntries() -> Int {
+        lock.lock()
+        let snapshot = fingerprintByPath
+        lock.unlock()
+
+        var evictedPaths: [String] = []
+        for (path, cachedFP) in snapshot {
+            let currentFP = FileFingerprint.current(for: URL(fileURLWithPath: path))
+            if currentFP == nil || currentFP != cachedFP {
+                evictedPaths.append(path)
+            }
+        }
+
+        for path in evictedPaths {
+            removeEntries(forPath: path)
+        }
+        return evictedPaths.count
     }
 
     func removeAll() {
         cache.removeAllObjects()
+        lock.lock()
+        keysByPath.removeAll()
+        fingerprintByPath.removeAll()
+        lock.unlock()
     }
 }
 
 private final class ThreadSafeCGImageCache: @unchecked Sendable {
     private let cache = NSCache<NSString, CGImageBox>()
+    private let lock = NSLock()
+    private var keysByPath: [String: Set<String>] = [:]
+    private var fingerprintByPath: [String: FileFingerprint?] = [:]
 
     init(countLimit: Int, totalCostLimit: Int) {
         cache.countLimit = countLimit
@@ -60,13 +150,72 @@ private final class ThreadSafeCGImageCache: @unchecked Sendable {
         cache.object(forKey: key as NSString)?.image
     }
 
-    func insert(_ image: CGImage, forKey key: String) {
-        let box = CGImageBox(image)
+    func insert(_ image: CGImage, forKey key: String, url: URL) {
+        let canonicalPath = url.standardizedFileURL.path
+        let fp = FileFingerprint.current(for: url)
+        let box = CGImageBox(image, path: canonicalPath, fingerprint: fp)
         cache.setObject(box, forKey: key as NSString, cost: box.estimatedByteCost)
+
+        lock.lock()
+        keysByPath[canonicalPath, default: []].insert(key)
+        fingerprintByPath[canonicalPath] = fp
+        lock.unlock()
+    }
+
+    func removeEntries(forPath canonicalPath: String) {
+        lock.lock()
+        let keys = keysByPath.removeValue(forKey: canonicalPath) ?? []
+        fingerprintByPath.removeValue(forKey: canonicalPath)
+        lock.unlock()
+
+        for key in keys {
+            cache.removeObject(forKey: key as NSString)
+        }
+    }
+
+    func removeEntries(matchingPathPrefix prefix: String) {
+        lock.lock()
+        let matchingPaths = keysByPath.keys.filter { $0.hasPrefix(prefix) }
+        var keysToRemove: [String] = []
+        for path in matchingPaths {
+            if let keys = keysByPath.removeValue(forKey: path) {
+                keysToRemove.append(contentsOf: keys)
+            }
+            fingerprintByPath.removeValue(forKey: path)
+        }
+        lock.unlock()
+
+        for key in keysToRemove {
+            cache.removeObject(forKey: key as NSString)
+        }
+    }
+
+    @discardableResult
+    func invalidateStaleEntries() -> Int {
+        lock.lock()
+        let snapshot = fingerprintByPath
+        lock.unlock()
+
+        var evictedPaths: [String] = []
+        for (path, cachedFP) in snapshot {
+            let currentFP = FileFingerprint.current(for: URL(fileURLWithPath: path))
+            if currentFP == nil || currentFP != cachedFP {
+                evictedPaths.append(path)
+            }
+        }
+
+        for path in evictedPaths {
+            removeEntries(forPath: path)
+        }
+        return evictedPaths.count
     }
 
     func removeAll() {
         cache.removeAllObjects()
+        lock.lock()
+        keysByPath.removeAll()
+        fingerprintByPath.removeAll()
+        lock.unlock()
     }
 }
 
@@ -81,9 +230,9 @@ public struct PreviewBuildProgress: Sendable {
     }
 }
 
-/// Two-stage progressive image pipeline with cost-limited `NSCache`s and Application Support disk cache:
-/// - **Stage 1 (Screen Proxy):** ~2560px max dimension (scaled to display backing scale), fast & memory-light.
-/// - **Stage 2 (Lazy 1:1 Full Res):** decoded only on zoom past proxy resolution, cancelled immediately on navigation.
+/// Two-stage progressive image pipeline with cost-limited `NSCache`s, Application Support disk cache,
+/// dedicated bounded decode queues, hard per-image timeouts, batch-execution pause isolation, and
+/// fingerprint-aware selective cache invalidation.
 public final class ImageCachePipeline: Sendable {
     private let decoder: RawImageDecoder
     public let diskCache: PreviewDiskCache
@@ -132,7 +281,7 @@ public final class ImageCachePipeline: Sendable {
         lensCorrectionEnabled: Bool
     ) -> String {
         let lensPart = (role == .raw && lensCorrectionEnabled) ? "L1" : "L0"
-        return "\(role.rawValue)::\(tier.keyComponent)::\(lensPart)::\(url.path)"
+        return "\(role.rawValue)::\(tier.keyComponent)::\(lensPart)::\(url.standardizedFileURL.path)"
     }
 
     /// Synchronous best-available cache lookup (returns full-res if cached, otherwise Stage 1 proxy).
@@ -165,23 +314,25 @@ public final class ImageCachePipeline: Sendable {
     }
 
     public func cachedThumbnail(for url: URL, maxPixelSize: Int = 360) -> CGImage? {
-        thumbnailCache.image(forKey: "\(maxPixelSize)::\(url.path)")
+        thumbnailCache.image(forKey: "\(maxPixelSize)::\(url.standardizedFileURL.path)")
     }
 
-    /// Stage 1: Loads screen-sized proxy (checks RAM cache -> Application Support disk cache -> decodes & caches).
+    /// Stage 1: Loads screen-sized proxy (checks RAM cache -> Application Support disk cache -> bounded decode & cache).
     public func loadProxyImage(
         for url: URL,
         role: ImageRole,
         lensCorrectionEnabled: Bool,
         maxPixelSize: Int = 2560,
-        priority: TaskPriority = .userInitiated
+        priority: TaskPriority = .userInitiated,
+        bypassMemoryCache: Bool = false
     ) async throws -> DecodedPhotoImage {
-        if let hit = cachedBestImage(
-            for: url,
-            role: role,
-            lensCorrectionEnabled: lensCorrectionEnabled,
-            proxyMaxPixels: maxPixelSize
-        ) {
+        if !bypassMemoryCache,
+           let hit = cachedBestImage(
+               for: url,
+               role: role,
+               lensCorrectionEnabled: lensCorrectionEnabled,
+               proxyMaxPixels: maxPixelSize
+           ) {
             return hit
         }
         return try await coordinator.loadImage(
@@ -190,7 +341,8 @@ public final class ImageCachePipeline: Sendable {
             tier: .proxy(maxPixelSize: maxPixelSize),
             lensCorrectionEnabled: lensCorrectionEnabled,
             persistToDisk: true,
-            priority: priority
+            priority: priority,
+            bypassDiskCache: bypassMemoryCache
         )
     }
 
@@ -210,8 +362,17 @@ public final class ImageCachePipeline: Sendable {
             tier: .full,
             lensCorrectionEnabled: lensCorrectionEnabled,
             persistToDisk: false,
-            priority: priority
+            priority: priority,
+            bypassDiskCache: false
         )
+    }
+
+    /// Embedded preview fallback ONLY when `CIRAWFilter` stalls or fails on a RAW file.
+    public func loadEmbeddedRAWFallback(
+        for url: URL,
+        maxPixelSize: Int = 2560
+    ) async -> DecodedPhotoImage? {
+        await decoder.decodeEmbeddedRAWPreviewAsync(at: url, maxPixelSize: maxPixelSize)
     }
 
     /// Cancels all in-flight Stage 2 full-resolution decodes (e.g., immediately when navigating to another photo).
@@ -228,7 +389,26 @@ public final class ImageCachePipeline: Sendable {
         }
     }
 
-    /// Fast thumbnail loader for filmstrip & Gallery View.
+    /// Immediately cancels ALL background RAW/JPEG decodes, thumbnails, and prefetches and pauses new
+    /// background decode starts until `resumeDecodingAfterBatchExecution()` is called (isolates Review & Execute).
+    public func pauseAllDecodingForBatchExecution() async {
+        await coordinator.pauseAllForBatchExecution()
+    }
+
+    /// Resumes background decoding after Review & Execute finishes (or if the Review sheet is dismissed).
+    public func resumeDecodingAfterBatchExecution() async {
+        await coordinator.resumeAfterBatchExecution()
+    }
+
+    /// Cancels background prefetches & thumbnails without pausing foreground viewer loads (e.g., on opening Review sheet).
+    public func cancelBackgroundPrefetchesAndThumbnails() {
+        Task {
+            await coordinator.cancelAllPrefetches()
+            await coordinator.cancelAllThumbnails()
+        }
+    }
+
+    /// Fast thumbnail loader for filmstrip & Gallery View (runs on bounded thumbnail GCD queue).
     public func loadThumbnail(for url: URL, maxPixelSize: Int = 360) async -> CGImage? {
         if let hit = cachedThumbnail(for: url, maxPixelSize: maxPixelSize) {
             return hit
@@ -293,7 +473,8 @@ public final class ImageCachePipeline: Sendable {
         }
     }
 
-    /// Optional "Build Previews" background pass: pre-renders Stage 1 RAW & JPEG screen proxies to disk cache.
+    /// Optional "Build Previews" background pass: pre-renders Stage 1 RAW & JPEG screen proxies to disk cache
+    /// using the bounded decode queues (never saturating Swift's cooperative pool).
     public func buildDiskPreviews(
         pairs: [PhotoPair],
         lensCorrectionEnabled: Bool,
@@ -334,7 +515,7 @@ public final class ImageCachePipeline: Sendable {
                         lensCorrectionEnabled: lensCorrectionEnabled,
                         maxPixelSize: proxyMaxPixels
                     ) {
-                        if let decoded = try? decoder.decodeImage(
+                        if let decoded = try? await decoder.decodeImageAsync(
                             at: url,
                             role: role,
                             tier: tier,
@@ -375,8 +556,34 @@ public final class ImageCachePipeline: Sendable {
             }
         }
 
-        // Prevent disk cache from growing unbounded
         diskCache.trimIfExceeding(maxBytes: maxCacheBytes)
+    }
+
+    // MARK: - Selective & Full Cache Invalidation
+
+    /// Invalidates ONLY cached entries whose underlying file on disk changed size/modification date or disappeared,
+    /// keeping unchanged thumbnails and decoded proxies warm for instant `Cmd+R` refresh.
+    @discardableResult
+    public func invalidateStaleMemoryEntries() -> Int {
+        let p = proxyCache.invalidateStaleEntries()
+        let f = fullResCache.invalidateStaleEntries()
+        let t = thumbnailCache.invalidateStaleEntries()
+        return p + f + t
+    }
+
+    public func invalidateCaches(for url: URL) {
+        let canonical = url.standardizedFileURL.path
+        proxyCache.removeEntries(forPath: canonical)
+        fullResCache.removeEntries(forPath: canonical)
+        thumbnailCache.removeEntries(forPath: canonical)
+    }
+
+    public func invalidateCaches(underDirectory directory: URL) {
+        let canonical = PathMirrorService.canonicalDirectoryURL(directory).path
+        let prefix = canonical.hasSuffix("/") ? canonical : canonical + "/"
+        proxyCache.removeEntries(matchingPathPrefix: prefix)
+        fullResCache.removeEntries(matchingPathPrefix: prefix)
+        thumbnailCache.removeEntries(matchingPathPrefix: prefix)
     }
 
     public func clearMemoryCaches() {
@@ -405,6 +612,7 @@ private actor DecodeCoordinator {
     private var inFlightFull: [String: Task<DecodedPhotoImage, Error>] = [:]
     private var inFlightThumbnails: [String: Task<CGImage?, Never>] = [:]
     private var prefetchTask: Task<Void, Never>?
+    private var isPausedForBatchExecution: Bool = false
 
     init(
         decoder: RawImageDecoder,
@@ -420,14 +628,45 @@ private actor DecodeCoordinator {
         self.thumbnailCache = thumbnailCache
     }
 
+    func pauseAllForBatchExecution() {
+        isPausedForBatchExecution = true
+        prefetchTask?.cancel()
+        prefetchTask = nil
+
+        for (_, task) in inFlightProxy {
+            task.cancel()
+        }
+        inFlightProxy.removeAll()
+
+        for (_, task) in inFlightFull {
+            task.cancel()
+        }
+        inFlightFull.removeAll()
+
+        for (_, task) in inFlightThumbnails {
+            task.cancel()
+        }
+        inFlightThumbnails.removeAll()
+    }
+
+    func resumeAfterBatchExecution() {
+        isPausedForBatchExecution = false
+    }
+
     func loadImage(
         url: URL,
         role: ImageRole,
         tier: DecodeTier,
         lensCorrectionEnabled: Bool,
         persistToDisk: Bool,
-        priority: TaskPriority
+        priority: TaskPriority,
+        bypassDiskCache: Bool
     ) async throws -> DecodedPhotoImage {
+        if isPausedForBatchExecution {
+            throw CancellationError()
+        }
+        try Task.checkCancellation()
+
         let key = ImageCachePipeline.cacheKey(
             for: url,
             role: role,
@@ -436,22 +675,26 @@ private actor DecodeCoordinator {
         )
 
         if tier.isFullResolution {
-            if let hit = fullResCache.value(forKey: key) { return hit }
-            if let existing = inFlightFull[key] { return try await existing.value }
+            if !bypassDiskCache, let hit = fullResCache.value(forKey: key) { return hit }
+            if let existing = inFlightFull[key], !existing.isCancelled {
+                return try await existing.value
+            }
         } else {
-            if let hit = proxyCache.value(forKey: key) { return hit }
-            if let existing = inFlightProxy[key] { return try await existing.value }
+            if !bypassDiskCache, let hit = proxyCache.value(forKey: key) { return hit }
+            if let existing = inFlightProxy[key], !existing.isCancelled {
+                return try await existing.value
+            }
         }
 
         let decoder = self.decoder
         let diskCache = self.diskCache
         let targetCache = tier.isFullResolution ? self.fullResCache : self.proxyCache
 
-        let task = Task.detached(priority: priority) { () throws -> DecodedPhotoImage in
+        let task = Task(priority: priority) { () throws -> DecodedPhotoImage in
             try Task.checkCancellation()
 
             // For Stage 1 proxies, check Application Support disk cache first
-            if case .proxy(let maxPx) = tier {
+            if !bypassDiskCache, case .proxy(let maxPx) = tier {
                 if let diskHit = diskCache.loadProxy(
                     for: url,
                     role: role,
@@ -464,22 +707,25 @@ private actor DecodeCoordinator {
                         nativePixelSize: diskHit.nativePixelSize,
                         isLensCorrectionSupported: diskHit.isLensCorrectionSupported
                     )
-                    targetCache.insert(result, forKey: key)
+                    targetCache.insert(result, forKey: key, url: url)
                     return result
                 }
             }
 
             try Task.checkCancellation()
-            let decoded = try decoder.decodeImage(
+
+            // Execute on dedicated bounded GCD decode pool (with autoreleasepool + hard timeout)
+            let decoded = try await decoder.decodeImageAsync(
                 at: url,
                 role: role,
                 tier: tier,
                 lensCorrectionEnabled: lensCorrectionEnabled
             )
-            try Task.checkCancellation()
-            targetCache.insert(decoded, forKey: key)
 
-            // Persist Stage 1 screen proxies to disk cache asynchronously for instant repeat browsing
+            try Task.checkCancellation()
+            targetCache.insert(decoded, forKey: key, url: url)
+
+            // Persist Stage 1 screen proxies to disk cache for instant repeat browsing
             if persistToDisk, case .proxy(let maxPx) = tier {
                 diskCache.storeProxy(
                     decoded.image,
@@ -502,46 +748,58 @@ private actor DecodeCoordinator {
         }
 
         do {
-            let result = try await task.value
+            let result = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
             if tier.isFullResolution {
-                inFlightFull.removeValue(forKey: key)
+                if inFlightFull[key] == task { inFlightFull.removeValue(forKey: key) }
             } else {
-                inFlightProxy.removeValue(forKey: key)
+                if inFlightProxy[key] == task { inFlightProxy.removeValue(forKey: key) }
             }
             return result
         } catch {
             if tier.isFullResolution {
-                inFlightFull.removeValue(forKey: key)
+                if inFlightFull[key] == task { inFlightFull.removeValue(forKey: key) }
             } else {
-                inFlightProxy.removeValue(forKey: key)
+                if inFlightProxy[key] == task { inFlightProxy.removeValue(forKey: key) }
             }
             throw error
         }
     }
 
     func loadThumbnail(url: URL, maxPixelSize: Int) async -> CGImage? {
-        let key = "\(maxPixelSize)::\(url.path)"
+        guard !isPausedForBatchExecution, !Task.isCancelled else { return nil }
+        let key = "\(maxPixelSize)::\(url.standardizedFileURL.path)"
         if let cached = thumbnailCache.image(forKey: key) {
             return cached
         }
-        if let existing = inFlightThumbnails[key] {
+        if let existing = inFlightThumbnails[key], !existing.isCancelled {
             return await existing.value
         }
 
         let decoder = self.decoder
         let thumbnailCache = self.thumbnailCache
-        let task = Task.detached(priority: .utility) { () -> CGImage? in
+        let task = Task(priority: .utility) { () -> CGImage? in
             if Task.isCancelled { return nil }
-            guard let thumb = decoder.decodeThumbnail(at: url, maxPixelSize: maxPixelSize) else {
+            guard let thumb = await decoder.decodeThumbnailAsync(at: url, maxPixelSize: maxPixelSize) else {
                 return nil
             }
-            thumbnailCache.insert(thumb, forKey: key)
+            if Task.isCancelled { return nil }
+            thumbnailCache.insert(thumb, forKey: key, url: url)
             return thumb
         }
 
         inFlightThumbnails[key] = task
-        let result = await task.value
-        inFlightThumbnails.removeValue(forKey: key)
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        if inFlightThumbnails[key] == task {
+            inFlightThumbnails.removeValue(forKey: key)
+        }
         return result
     }
 
@@ -558,7 +816,7 @@ private actor DecodeCoordinator {
             inFlightProxy.removeValue(forKey: key)
         }
 
-        guard !targets.isEmpty else {
+        guard !isPausedForBatchExecution, !targets.isEmpty else {
             prefetchTask = nil
             return
         }
@@ -566,7 +824,8 @@ private actor DecodeCoordinator {
         prefetchTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             await withTaskGroup(of: Void.self) { group in
-                let maxConcurrency = 2
+                // Bounded to 1 concurrent background prefetch so foreground RAW decodes always get immediate slot access
+                let maxConcurrency = 1
                 var nextIdx = 0
 
                 func enqueueNext() {
@@ -581,7 +840,8 @@ private actor DecodeCoordinator {
                             tier: tier,
                             lensCorrectionEnabled: lensCorrectionEnabled,
                             persistToDisk: true,
-                            priority: .utility
+                            priority: .utility,
+                            bypassDiskCache: false
                         )
                     }
                 }

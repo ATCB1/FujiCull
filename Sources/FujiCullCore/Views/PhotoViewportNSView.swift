@@ -380,6 +380,11 @@ public final class PhotoViewportNSView: NSView {
     // MARK: - Pointer Panning & Wipe Dragging
 
     public override func mouseDown(with event: NSEvent) {
+        if let responder = window?.firstResponder, responder is NSTextView || responder is NSTextField {
+            window?.makeFirstResponder(nil)
+            NotificationCenter.default.post(name: Notification.Name("FujiCullResignTextInputFocus"), object: nil)
+        }
+
         let point = convert(event.locationInWindow, from: nil)
 
         if case .wipe = content, isPointNearWipeDivider(point) {

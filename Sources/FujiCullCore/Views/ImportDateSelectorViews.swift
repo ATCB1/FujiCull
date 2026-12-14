@@ -48,6 +48,9 @@ public struct ImportWindowConfigurator: NSViewRepresentable {
         window.backgroundColor = CullTheme.nsSurfaceBackground
         window.styleMask.insert(.resizable)
         coordinator.observe(window: window)
+        // Ensure the Importer window reliably activates and becomes key so TextFields accept typing immediately.
+        NSApp?.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
     }
 
     @MainActor
@@ -424,7 +427,7 @@ public struct VerticalDateRollerView: View {
     }
 }
 
-// MARK: - Single Interactive Month Calendar (Shared by Roller Click-to-Expand & Custom Date Range)
+// MARK: - Spacious Fluid Custom Single-Month Calendar (Shared by Importer & Final Photo Library)
 
 public struct PhotoMonthCalendarView: View {
     public enum Mode {
@@ -442,9 +445,25 @@ public struct PhotoMonthCalendarView: View {
     public let mode: Mode
     public let photoCountByDayKey: [String: Int]
     public let appearanceMode: AppAppearanceMode
+    public let showEditableRangeInputs: Bool
+    public let initialFocusedField: EditableRangeField?
+    public let onRequestClose: (() -> Void)?
+
+    public enum EditableRangeField: Hashable, Sendable {
+        case start
+        case end
+    }
 
     @ViewState private var displayedMonthStart: Date
+    @ViewState private var monthTransitionDirection: Int = 1
     @ViewState private var pendingRangeAnchorKey: String? = nil
+
+    // Plain Backspace-editable text buffers for Start & End dates (never auto-overwrite while typing)
+    @ViewState private var startText: String = ""
+    @ViewState private var endText: String = ""
+    @ViewState private var startInvalid: Bool = false
+    @ViewState private var endInvalid: Bool = false
+    @FocusState private var focusedField: EditableRangeField?
 
     private let calendar: Calendar = {
         var cal = Calendar(identifier: .gregorian)
@@ -452,22 +471,23 @@ public struct PhotoMonthCalendarView: View {
         return cal
     }()
 
-    private static let monthTitleFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "MMMM yyyy"
-        return f
-    }()
-
+    private static let monthNames = Calendar(identifier: .gregorian).monthSymbols
     private static let weekdaySymbols = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
 
     public init(
         mode: Mode,
         photoCountByDayKey: [String: Int],
-        appearanceMode: AppAppearanceMode
+        appearanceMode: AppAppearanceMode,
+        showEditableRangeInputs: Bool = false,
+        initialFocusedField: EditableRangeField? = nil,
+        onRequestClose: (() -> Void)? = nil
     ) {
         self.mode = mode
         self.photoCountByDayKey = photoCountByDayKey
         self.appearanceMode = appearanceMode
+        self.showEditableRangeInputs = showEditableRangeInputs
+        self.initialFocusedField = initialFocusedField
+        self.onRequestClose = onRequestClose
 
         let cal = Calendar(identifier: .gregorian)
         let seedDate: Date = {
@@ -481,12 +501,42 @@ public struct PhotoMonthCalendarView: View {
                     return d
                 }
                 return Date()
-            case .rangeSelection(let start, _):
-                return start.wrappedValue
+            case .rangeSelection(let start, let end):
+                return min(start.wrappedValue, end.wrappedValue)
             }
         }()
         let comps = cal.dateComponents([.year, .month], from: seedDate)
         self._displayedMonthStart = ViewState(initialValue: cal.date(from: comps) ?? Date())
+
+        if case .rangeSelection(let start, let end) = mode {
+            let lo = min(start.wrappedValue, end.wrappedValue)
+            let hi = max(start.wrappedValue, end.wrappedValue)
+            self._startText = ViewState(initialValue: ShootDateRangeFormatter.formatEditableUserDate(lo, calendar: cal))
+            self._endText = ViewState(initialValue: ShootDateRangeFormatter.formatEditableUserDate(hi, calendar: cal))
+        }
+    }
+
+    private var displayedMonthIndex: Int {
+        calendar.component(.month, from: displayedMonthStart)
+    }
+
+    private var displayedYear: Int {
+        calendar.component(.year, from: displayedMonthStart)
+    }
+
+    private var selectableYears: [Int] {
+        var years = Set<Int>()
+        let currentYear = calendar.component(.year, from: Date())
+        for y in (currentYear - 10)...(currentYear + 2) {
+            years.insert(y)
+        }
+        years.insert(displayedYear)
+        for dayKey in photoCountByDayKey.keys {
+            if let y = Int(dayKey.prefix(4)) {
+                years.insert(y)
+            }
+        }
+        return years.sorted()
     }
 
     private var activeRangeKeys: (start: String?, end: String?) {
@@ -545,25 +595,83 @@ public struct PhotoMonthCalendarView: View {
         let accent = CullFlag.keepRAW.badgeColor
         let photoDotColor = CullFlag.keepJPEG.badgeColor
 
-        VStack(alignment: .leading, spacing: 10) {
-            // Month navigation header
+        VStack(alignment: .leading, spacing: 12) {
+            // Optional plain Backspace-editable Start & End date fields at top of popover
+            if showEditableRangeInputs, case .rangeSelection = mode {
+                editableRangeInputBar
+                Divider().overlay(CullTheme.hairlineBorder)
+            }
+
+            // Fluid Month & Year Navigation Header
             HStack(spacing: 8) {
                 Button {
                     shiftMonth(by: -1)
                 } label: {
                     Image(systemName: "chevron.left")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(CullTheme.primaryText)
-                        .frame(width: 24, height: 24)
-                        .background(RoundedRectangle(cornerRadius: 5).fill(CullTheme.elevatedSurface))
+                        .frame(width: 28, height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(CullTheme.elevatedSurface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                                )
+                        )
                 }
                 .buttonStyle(.plain)
+                .help("Previous month")
 
                 Spacer()
 
-                Text(Self.monthTitleFormatter.string(from: displayedMonthStart))
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(CullTheme.primaryText)
+                HStack(spacing: 4) {
+                    // Quick Month dropdown menu
+                    Menu {
+                        ForEach(1...12, id: \.self) { monthNum in
+                            Button(Self.monthNames[monthNum - 1]) {
+                                jumpTo(year: displayedYear, month: monthNum)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(Self.monthNames[max(0, min(11, displayedMonthIndex - 1))])
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(CullTheme.primaryText)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(CullTheme.mutedText)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(CullTheme.elevatedSurface.opacity(0.65)))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+
+                    // Quick Year dropdown menu
+                    Menu {
+                        ForEach(selectableYears.reversed(), id: \.self) { yr in
+                            Button("\(yr)") {
+                                jumpTo(year: yr, month: displayedMonthIndex)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(String(displayedYear))
+                                .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(CullTheme.primaryText)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(CullTheme.mutedText)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(CullTheme.elevatedSurface.opacity(0.65)))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
 
                 Spacer()
 
@@ -571,28 +679,36 @@ public struct PhotoMonthCalendarView: View {
                     shiftMonth(by: 1)
                 } label: {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(CullTheme.primaryText)
-                        .frame(width: 24, height: 24)
-                        .background(RoundedRectangle(cornerRadius: 5).fill(CullTheme.elevatedSurface))
+                        .frame(width: 28, height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(CullTheme.elevatedSurface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                                )
+                        )
                 }
                 .buttonStyle(.plain)
+                .help("Next month")
             }
 
             // Quick month jump chips when photos span multiple months
             if availableMonths.count > 1 {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 5) {
                         ForEach(availableMonths, id: \.self) { mDate in
                             let isCurrent = calendar.isDate(mDate, equalTo: displayedMonthStart, toGranularity: .month)
                             Button {
-                                displayedMonthStart = mDate
+                                navigateToMonth(mDate)
                             } label: {
                                 Text(shortMonthLabel(mDate))
-                                    .font(.system(size: 9.5, weight: isCurrent ? .semibold : .regular, design: .monospaced))
+                                    .font(.system(size: 10, weight: isCurrent ? .semibold : .regular, design: .monospaced))
                                     .foregroundStyle(isCurrent ? CullTheme.primaryText : CullTheme.secondaryText)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2.5)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
                                     .background(
                                         Capsule(style: .continuous)
                                             .fill(isCurrent ? CullTheme.controlActive : CullTheme.canvasBackground)
@@ -612,13 +728,13 @@ public struct PhotoMonthCalendarView: View {
             HStack(spacing: 0) {
                 ForEach(Self.weekdaySymbols, id: \.self) { symbol in
                     Text(symbol)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(CullTheme.mutedText)
                         .frame(maxWidth: .infinity)
                 }
             }
 
-            // Calendar week rows (zero horizontal spacing so connecting range bands join seamlessly!)
+            // Spacious calendar week rows (~36pt tall cells, smooth animated month transitions)
             let weekCount = cells.count / 7
             VStack(spacing: 4) {
                 ForEach(0..<weekCount, id: \.self) { weekIdx in
@@ -649,19 +765,19 @@ public struct PhotoMonthCalendarView: View {
                                                 Rectangle()
                                                     .fill((isStart || isInBetween) ? accent.opacity(0.28) : Color.clear)
                                             }
-                                            .frame(height: 28)
+                                            .frame(height: 30)
                                         }
 
                                         // Endpoint circle highlight
                                         if isStart || isEnd {
                                             Circle()
                                                 .fill(accent)
-                                                .frame(width: 28, height: 28)
+                                                .frame(width: 30, height: 30)
                                         }
 
-                                        VStack(spacing: 1.5) {
+                                        VStack(spacing: 2) {
                                             Text("\(dayNum)")
-                                                .font(.system(size: 11.5, weight: (isStart || isEnd) ? .bold : (shotCount > 0 ? .semibold : .regular), design: .rounded))
+                                                .font(.system(size: 12, weight: (isStart || isEnd) ? .bold : (shotCount > 0 ? .semibold : .regular), design: .rounded))
                                                 .foregroundStyle(
                                                     (isStart || isEnd)
                                                         ? Color.white
@@ -670,28 +786,36 @@ public struct PhotoMonthCalendarView: View {
 
                                             if shotCount > 0 {
                                                 Circle()
-                                                    .fill((isStart || isEnd) ? Color.white.opacity(0.9) : photoDotColor)
-                                                    .frame(width: 4, height: 4)
+                                                    .fill((isStart || isEnd) ? Color.white.opacity(0.92) : photoDotColor)
+                                                    .frame(width: 4.5, height: 4.5)
                                             } else {
-                                                Color.clear.frame(width: 4, height: 4)
+                                                Color.clear.frame(width: 4.5, height: 4.5)
                                             }
                                         }
                                     }
                                     .frame(maxWidth: .infinity)
-                                    .frame(height: 34)
+                                    .frame(height: 36)
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .help(shotCount > 0 ? "\(dayKey) · \(shotCount) shot\(shotCount == 1 ? "" : "s")" : dayKey)
+                                .help(shotCount > 0 ? "\(dayKey) · \(shotCount) photo\(shotCount == 1 ? "" : "s")" : dayKey)
                             } else {
                                 Color.clear
                                     .frame(maxWidth: .infinity)
-                                    .frame(height: 34)
+                                    .frame(height: 36)
                             }
                         }
                     }
                 }
             }
+            .id(displayedMonthStart)
+            .transition(
+                .asymmetric(
+                    insertion: .move(edge: monthTransitionDirection >= 0 ? .trailing : .leading).combined(with: .opacity),
+                    removal: .move(edge: monthTransitionDirection >= 0 ? .leading : .trailing).combined(with: .opacity)
+                )
+            )
+            .clipped()
 
             Divider().overlay(CullTheme.hairlineBorder)
 
@@ -700,9 +824,9 @@ public struct PhotoMonthCalendarView: View {
                 HStack(spacing: 4) {
                     Circle()
                         .fill(photoDotColor)
-                        .frame(width: 5, height: 5)
+                        .frame(width: 5.5, height: 5.5)
                     Text("Has photos")
-                        .font(.system(size: 10))
+                        .font(.system(size: 10.5))
                         .foregroundStyle(CullTheme.secondaryText)
                 }
 
@@ -711,45 +835,221 @@ public struct PhotoMonthCalendarView: View {
                 switch mode {
                 case .jumpToDate:
                     Text("Click any date to jump")
-                        .font(.system(size: 10))
+                        .font(.system(size: 10.5))
                         .foregroundStyle(CullTheme.mutedText)
                 case .rangeSelection:
                     Text(pendingRangeAnchorKey != nil ? "Click end date to finish range" : "Click start, then end date")
-                        .font(.system(size: 10, weight: pendingRangeAnchorKey != nil ? .semibold : .regular))
+                        .font(.system(size: 10.5, weight: pendingRangeAnchorKey != nil ? .semibold : .regular))
                         .foregroundStyle(pendingRangeAnchorKey != nil ? accent : CullTheme.mutedText)
                 }
             }
         }
-        .padding(14)
-        .frame(width: 310)
+        .padding(16)
+        .frame(width: 348)
         .background(CullTheme.surfaceBackground)
         .preferredColorScheme(appearanceMode.preferredColorScheme)
+        .onAppear {
+            if let initialFocusedField, showEditableRangeInputs {
+                DispatchQueue.main.async {
+                    focusedField = initialFocusedField
+                }
+            }
+        }
+        .onChange(of: focusedField) { oldField, newField in
+            if oldField == .start && newField != .start {
+                commitTypedStartDate()
+            }
+            if oldField == .end && newField != .end {
+                commitTypedEndDate()
+            }
+        }
+    }
+
+    // MARK: - Plain Backspace-Editable Start / End Date Inputs
+
+    private var editableRangeInputBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Start Date")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(CullTheme.mutedText)
+                    TextField("DD/MM/YYYY", text: $startText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(CullTheme.primaryText)
+                        .focused($focusedField, equals: .start)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(CullTheme.canvasBackground)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .stroke(
+                                            startInvalid
+                                                ? Color.red.opacity(0.85)
+                                                : (focusedField == .start ? CullFlag.keepRAW.badgeColor : CullTheme.hairlineBorder),
+                                            lineWidth: startInvalid || focusedField == .start ? 1.25 : 1
+                                        )
+                                )
+                        )
+                        .onChange(of: startText) { _, _ in
+                            if startInvalid { startInvalid = false }
+                        }
+                        .onSubmit {
+                            commitTypedStartDate()
+                            focusedField = .end
+                        }
+                        .onExitCommand {
+                            focusedField = nil
+                            onRequestClose?()
+                        }
+                }
+
+                Text("→")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(CullTheme.mutedText)
+                    .padding(.top, 14)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("End Date")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(CullTheme.mutedText)
+                    TextField("DD/MM/YYYY", text: $endText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(CullTheme.primaryText)
+                        .focused($focusedField, equals: .end)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(CullTheme.canvasBackground)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .stroke(
+                                            endInvalid
+                                                ? Color.red.opacity(0.85)
+                                                : (focusedField == .end ? CullFlag.keepRAW.badgeColor : CullTheme.hairlineBorder),
+                                            lineWidth: endInvalid || focusedField == .end ? 1.25 : 1
+                                        )
+                                )
+                        )
+                        .onChange(of: endText) { _, _ in
+                            if endInvalid { endInvalid = false }
+                        }
+                        .onSubmit {
+                            commitTypedEndDate()
+                            focusedField = nil
+                        }
+                        .onExitCommand {
+                            focusedField = nil
+                            onRequestClose?()
+                        }
+                }
+            }
+
+            if startInvalid || endInvalid {
+                Text("Use DD/MM/YYYY, D/M/YYYY, or YYYY-MM-DD")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(Color.red.opacity(0.88))
+            }
+        }
+    }
+
+    private func commitTypedStartDate() {
+        guard case .rangeSelection(let startBinding, let endBinding) = mode else { return }
+        guard let parsed = ShootDateRangeFormatter.parseFlexibleUserDate(startText, calendar: calendar) else {
+            startInvalid = true
+            return
+        }
+        startInvalid = false
+        pendingRangeAnchorKey = nil
+        let currentEnd = endBinding.wrappedValue
+        if parsed > currentEnd {
+            startBinding.wrappedValue = currentEnd
+            endBinding.wrappedValue = parsed
+            startText = ShootDateRangeFormatter.formatEditableUserDate(currentEnd, calendar: calendar)
+            endText = ShootDateRangeFormatter.formatEditableUserDate(parsed, calendar: calendar)
+        } else {
+            startBinding.wrappedValue = parsed
+            startText = ShootDateRangeFormatter.formatEditableUserDate(parsed, calendar: calendar)
+        }
+        navigateToMonth(parsed)
+    }
+
+    private func commitTypedEndDate() {
+        guard case .rangeSelection(let startBinding, let endBinding) = mode else { return }
+        guard let parsed = ShootDateRangeFormatter.parseFlexibleUserDate(endText, calendar: calendar) else {
+            endInvalid = true
+            return
+        }
+        endInvalid = false
+        pendingRangeAnchorKey = nil
+        let currentStart = startBinding.wrappedValue
+        if parsed < currentStart {
+            startBinding.wrappedValue = parsed
+            endBinding.wrappedValue = currentStart
+            startText = ShootDateRangeFormatter.formatEditableUserDate(parsed, calendar: calendar)
+            endText = ShootDateRangeFormatter.formatEditableUserDate(currentStart, calendar: calendar)
+        } else {
+            endBinding.wrappedValue = parsed
+            endText = ShootDateRangeFormatter.formatEditableUserDate(parsed, calendar: calendar)
+        }
+        navigateToMonth(parsed)
     }
 
     private func handleDayTap(date: Date, dayKey: String) {
+        focusedField = nil
         switch mode {
         case .jumpToDate(_, _, let onSelectDayKey):
             onSelectDayKey(dayKey)
 
         case .rangeSelection(let startBinding, let endBinding):
+            startInvalid = false
+            endInvalid = false
             if let anchorKey = pendingRangeAnchorKey,
                let anchorDate = ImportGroupingEngine.date(fromDayKey: anchorKey, calendar: calendar) {
                 let lo = min(anchorDate, date)
                 let hi = max(anchorDate, date)
                 startBinding.wrappedValue = lo
                 endBinding.wrappedValue = hi
+                startText = ShootDateRangeFormatter.formatEditableUserDate(lo, calendar: calendar)
+                endText = ShootDateRangeFormatter.formatEditableUserDate(hi, calendar: calendar)
                 pendingRangeAnchorKey = nil
             } else {
                 pendingRangeAnchorKey = dayKey
                 startBinding.wrappedValue = date
                 endBinding.wrappedValue = date
+                startText = ShootDateRangeFormatter.formatEditableUserDate(date, calendar: calendar)
+                endText = ShootDateRangeFormatter.formatEditableUserDate(date, calendar: calendar)
             }
         }
     }
 
     private func shiftMonth(by delta: Int) {
+        monthTransitionDirection = delta >= 0 ? 1 : -1
         if let next = calendar.date(byAdding: .month, value: delta, to: displayedMonthStart) {
-            displayedMonthStart = next
+            withAnimation(.easeInOut(duration: 0.2)) {
+                displayedMonthStart = next
+            }
+        }
+    }
+
+    private func jumpTo(year: Int, month: Int) {
+        guard let target = calendar.date(from: DateComponents(year: year, month: month, day: 1)) else {
+            return
+        }
+        navigateToMonth(target)
+    }
+
+    private func navigateToMonth(_ date: Date) {
+        let comps = calendar.dateComponents([.year, .month], from: date)
+        guard let targetStart = calendar.date(from: comps) else { return }
+        monthTransitionDirection = targetStart >= displayedMonthStart ? 1 : -1
+        withAnimation(.easeInOut(duration: 0.2)) {
+            displayedMonthStart = targetStart
         }
     }
 
@@ -758,5 +1058,126 @@ public struct PhotoMonthCalendarView: View {
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "MMM yy"
         return f.string(from: date)
+    }
+}
+
+// MARK: - Shared Editable Date Range Control (Plain Backspace-Editable Fields + Fluid Calendar Popover)
+
+/// Replaces native macOS `DatePicker` controls everywhere (Final Library toolbar & Importer Date Range mode).
+/// Displays two plain Backspace-editable date fields (`DD/MM/YYYY`, `D/M/YYYY`, or `YYYY-MM-DD`) paired with a
+/// fluid custom single-calendar popover. Clicking either field or the calendar icon opens the calendar popover
+/// cleanly without trapping keyboard focus after closing.
+public struct EditableDateRangeControl: View {
+    @Binding public var startDate: Date
+    @Binding public var endDate: Date
+    public let photoCountByDayKey: [String: Int]
+    public let appearanceMode: AppAppearanceMode
+
+    @ViewState private var showPopover: Bool = false
+    @ViewState private var popoverFocusField: PhotoMonthCalendarView.EditableRangeField? = nil
+
+    public init(
+        startDate: Binding<Date>,
+        endDate: Binding<Date>,
+        photoCountByDayKey: [String: Int],
+        appearanceMode: AppAppearanceMode
+    ) {
+        self._startDate = startDate
+        self._endDate = endDate
+        self.photoCountByDayKey = photoCountByDayKey
+        self.appearanceMode = appearanceMode
+    }
+
+    private var formattedStart: String {
+        ShootDateRangeFormatter.formatEditableUserDate(min(startDate, endDate))
+    }
+
+    private var formattedEnd: String {
+        ShootDateRangeFormatter.formatEditableUserDate(max(startDate, endDate))
+    }
+
+    public var body: some View {
+        HStack(spacing: 4) {
+            Button {
+                popoverFocusField = nil
+                showPopover.toggle()
+            } label: {
+                Image(systemName: "calendar")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(CullFlag.keepRAW.badgeColor)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+            .help("Open custom date range calendar")
+
+            Button {
+                popoverFocusField = .start
+                showPopover = true
+            } label: {
+                Text(formattedStart)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(CullTheme.primaryText)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(CullTheme.elevatedSurface.opacity(0.85))
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("Click to type start date or pick from calendar")
+
+            Text("→")
+                .font(.system(size: 10.5))
+                .foregroundStyle(CullTheme.mutedText)
+
+            Button {
+                popoverFocusField = .end
+                showPopover = true
+            } label: {
+                Text(formattedEnd)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(CullTheme.primaryText)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(CullTheme.elevatedSurface.opacity(0.85))
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("Click to type end date or pick from calendar")
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 26)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(CullTheme.canvasBackground)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(showPopover ? CullFlag.keepRAW.badgeColor : CullTheme.hairlineBorder, lineWidth: 1)
+                )
+        )
+        .popover(isPresented: $showPopover, arrowEdge: .bottom) {
+            PhotoMonthCalendarView(
+                mode: .rangeSelection(
+                    startDate: $startDate,
+                    endDate: $endDate
+                ),
+                photoCountByDayKey: photoCountByDayKey,
+                appearanceMode: appearanceMode,
+                showEditableRangeInputs: true,
+                initialFocusedField: popoverFocusField,
+                onRequestClose: {
+                    showPopover = false
+                }
+            )
+        }
+        .onChange(of: showPopover) { _, isOpen in
+            if !isOpen {
+                popoverFocusField = nil
+                NSApp?.keyWindow?.makeFirstResponder(nil)
+            }
+        }
     }
 }

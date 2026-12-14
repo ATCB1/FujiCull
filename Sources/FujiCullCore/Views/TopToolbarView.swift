@@ -419,6 +419,36 @@ public struct TopToolbarView: View {
                         .help("Review & Execute every staged file operation before touching disk")
                     }
 
+                    // Refresh / Resync Folders & Library (⌘R)
+                    Button {
+                        viewModel.refreshWorkspaceAndLibrary()
+                    } label: {
+                        Group {
+                            if viewModel.isRefreshingWorkspace || (viewModel.isLibraryMode && viewModel.libraryViewModel.isScanning) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.75)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(CullTheme.secondaryText)
+                            }
+                        }
+                        .frame(width: 26, height: 26)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(CullTheme.elevatedSurface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(CullTheme.hairlineBorder, lineWidth: 1)
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .disabled(viewModel.isRefreshingWorkspace)
+                    .help("Refresh Folders & Library (⌘R)")
+
                     // Two-Tier Full-Screen Controls (available in BOTH Cull and Library views)
                     iconButton("arrow.up.left.and.arrow.down.right", isActive: viewModel.isMaximizedViewer) {
                         viewModel.toggleMaximizeViewer()

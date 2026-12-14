@@ -45,7 +45,8 @@ public struct ShortcutsPopoverView: View {
                 ("Pinch / ⌥+Scroll", "Smooth zoom toward cursor"),
                 ("Click-Drag / Scroll", "Pan when zoomed in"),
                 ("⌘L", "Switch between Culling & Final Photo Library"),
-                ("Esc", "Exit Full Screen / Close Library Lightbox"),
+                ("⌘R", "Refresh Folders & Library (or SD Cards in Importer)"),
+                ("Esc", "Exit Search Focus / Full Screen / Lightbox"),
                 ("⌘I", "Import from SD Card / Folder (Resizable Window)"),
                 ("⌘O / ⌘,", "Open shoot folder / Settings & Preferences")
             ])
