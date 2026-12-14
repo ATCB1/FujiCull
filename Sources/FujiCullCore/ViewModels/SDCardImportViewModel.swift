@@ -17,19 +17,65 @@ public final class SDCardImportViewModel: ObservableObject {
     @Published public var selectedSourceName: String?
     @Published public var isScanning: Bool = false
     @Published public var scannedRawFileCount: Int = 0
-    @Published public var allScannedItems: [ImportPhotoItem] = []
+    @Published public var allScannedItems: [ImportPhotoItem] = [] {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildAllFromScannedItems()
+            }
+        }
+    }
 
     // MARK: - Step 1: Selection, Thumbnail Size & Decoupled Date Roller / Date Range
-    @Published public var selectedItemIDs: Set<String> = []
-    @Published public var dateFilterMode: ImportDateFilterMode = .dateRoller
-    @Published public var scrollSpanDays: Int
+    @Published public var selectedItemIDs: Set<String> = [] {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildSelectionCaches()
+                rebuildCurrentGroupsCache()
+            }
+        }
+    }
+    @Published public var dateFilterMode: ImportDateFilterMode = .dateRoller {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildFilteredStep1ItemsCache()
+            }
+        }
+    }
+    @Published public var scrollSpanDays: Int {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildScrollBucketsCache()
+                if dateFilterMode == .dateRoller {
+                    rebuildFilteredStep1ItemsCache()
+                }
+            }
+        }
+    }
     /// Live immediate Date Roller highlight (`nil` = All Dates, or `ImportDateBucket.id`).
     /// Updates instantaneously during scrolling or chevron stepping so wheel animation stays responsive.
     @Published public var rollerDateID: String? = nil
     /// Debounced settled Date ID that actually drives `filteredStep1Items` and thumbnail decoding.
-    @Published public private(set) var committedDateID: String? = nil
-    @Published public var customRangeStart: Date = Date()
-    @Published public var customRangeEnd: Date = Date()
+    @Published public private(set) var committedDateID: String? = nil {
+        didSet {
+            if !isBatchUpdatingCaches && dateFilterMode == .dateRoller {
+                rebuildFilteredStep1ItemsCache()
+            }
+        }
+    }
+    @Published public var customRangeStart: Date = Date() {
+        didSet {
+            if !isBatchUpdatingCaches && dateFilterMode == .dateRange {
+                rebuildFilteredStep1ItemsCache()
+            }
+        }
+    }
+    @Published public var customRangeEnd: Date = Date() {
+        didSet {
+            if !isBatchUpdatingCaches && dateFilterMode == .dateRange {
+                rebuildFilteredStep1ItemsCache()
+            }
+        }
+    }
     @Published public var lastClickedItemID: String?
     @Published public var thumbnailWidth: Double
 
@@ -41,11 +87,38 @@ public final class SDCardImportViewModel: ObservableObject {
 
     // MARK: - Step 2: Grouping & Chronological Auto-Renaming
     @Published public var step: ImportSheetStep = .selectPhotos
-    @Published public var dayCutoffHour: Int
-    @Published public var splitIndices: [Int] = []
-    @Published public var groupDescriptions: [String] = [""]
+    @Published public var dayCutoffHour: Int {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildDayKeyCaches()
+                rebuildScrollBucketsCache()
+                rebuildFilteredStep1ItemsCache()
+                rebuildCurrentGroupsCache()
+            }
+        }
+    }
+    @Published public var splitIndices: [Int] = [] {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildCurrentGroupsCache()
+            }
+        }
+    }
+    @Published public var groupDescriptions: [String] = [""] {
+        didSet {
+            if !isBatchUpdatingCaches && !isUpdatingSingleGroupDescription {
+                refreshAllGroupDescriptionsInPlace()
+            }
+        }
+    }
     /// Stable persistent UUID per group so background thumbnail loads NEVER recreate a group's `TextField` mid-edit.
-    @Published public var groupIDs: [UUID] = [UUID()]
+    @Published public var groupIDs: [UUID] = [UUID()] {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildCurrentGroupsCache()
+            }
+        }
+    }
     @Published public var collapsedGroupIDs: Set<UUID> = []
     @Published public var appendSuffixOnDifferentConflict: Bool = false
     @Published public var renameMode: ImportRenameMode
@@ -68,6 +141,33 @@ public final class SDCardImportViewModel: ObservableObject {
     private let onDayCutoffChanged: (Int) -> Void
     private let onScrollSpanChanged: (Int) -> Void
     private let onThumbnailWidthChanged: (Double) -> Void
+
+    // MARK: - Staged Memoized Derived Caches
+    private static let bucketShortFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "MMM d"
+        return formatter
+    }()
+
+    private static let bucketYearFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy"
+        return formatter
+    }()
+
+    private var isBatchUpdatingCaches: Bool = false
+    private var isUpdatingSingleGroupDescription: Bool = false
+    private var cachedDayKeyByItemID: [String: String] = [:]
+    private var cachedPhotoCountByDayKey: [String: Int] = [:]
+    private var cachedAvailableShootingDays: [String] = []
+    private var cachedScrollBuckets: [ImportDateBucket] = []
+    private var cachedFilteredStep1Items: [ImportPhotoItem] = []
+    private var cachedSelectedItemsChronological: [ImportPhotoItem] = []
+    private var cachedSelectedTotalBytes: Int64 = 0
+    private var cachedSelectedTotalFiles: Int = 0
+    private var cachedCurrentGroups: [ImportGroupSection] = []
 
     private var scanTask: Task<Void, Never>?
     private var rollerDebounceTask: Task<Void, Never>?
@@ -145,10 +245,13 @@ public final class SDCardImportViewModel: ObservableObject {
         selectedSourceName = displayName
         isScanning = true
         scannedRawFileCount = 0
-        allScannedItems = []
-        selectedItemIDs = []
-        rollerDateID = nil
-        committedDateID = nil
+        withBatchCacheUpdate {
+            allScannedItems = []
+            selectedItemIDs = []
+            rollerDateID = nil
+            committedDateID = nil
+        }
+        rebuildAllFromScannedItems()
         step = .selectPhotos
         importResult = nil
         copyProgress = nil
@@ -161,14 +264,19 @@ public final class SDCardImportViewModel: ObservableObject {
                 }
             }
             guard !Task.isCancelled, let self else { return }
-            self.allScannedItems = scanned
-            self.selectedItemIDs = Set(scanned.map(\.id))
-            self.isScanning = false
-
-            if let first = scanned.first, let last = scanned.last {
-                self.customRangeStart = first.captureDate
-                self.customRangeEnd = last.captureDate
+            self.withBatchCacheUpdate {
+                self.allScannedItems = scanned
+                self.selectedItemIDs = Set(scanned.map(\.id))
+                if let first = scanned.first, let last = scanned.last {
+                    self.customRangeStart = first.captureDate
+                    self.customRangeEnd = last.captureDate
+                }
             }
+            self.rebuildDayKeyCaches()
+            self.rebuildScrollBucketsCache()
+            self.rebuildFilteredStep1ItemsCache()
+            self.rebuildSelectionCaches()
+            self.isScanning = false
             self.rebuildDefaultGroupsFromSelection()
         }
     }
@@ -184,35 +292,234 @@ public final class SDCardImportViewModel: ObservableObject {
         onThumbnailWidthChanged(clamped)
     }
 
+    // MARK: - Staged Memoized Cache Rebuilders
+
+    private func withBatchCacheUpdate(_ body: () -> Void) {
+        let wasBatching = isBatchUpdatingCaches
+        isBatchUpdatingCaches = true
+        body()
+        isBatchUpdatingCaches = wasBatching
+    }
+
+    private func rebuildAllFromScannedItems() {
+        rebuildDayKeyCaches()
+        rebuildScrollBucketsCache()
+        rebuildFilteredStep1ItemsCache()
+        rebuildSelectionCaches()
+        rebuildCurrentGroupsCache()
+    }
+
+    /// Stage A: day-key lookup, counts per logical shooting day, and sorted available days.
+    private func rebuildDayKeyCaches() {
+        var dayByID: [String: String] = [:]
+        dayByID.reserveCapacity(allScannedItems.count)
+        var counts: [String: Int] = [:]
+        let cal = Calendar.current
+        let cutoff = dayCutoffHour
+
+        for item in allScannedItems {
+            let key = ImportGroupingEngine.shootingDayString(
+                for: item.captureDate,
+                cutoffHour: cutoff,
+                calendar: cal
+            )
+            dayByID[item.id] = key
+            counts[key, default: 0] += 1
+        }
+
+        cachedDayKeyByItemID = dayByID
+        cachedPhotoCountByDayKey = counts
+        cachedAvailableShootingDays = counts.keys.sorted()
+    }
+
+    /// Stage B: discrete N-day scroll buckets using static `DateFormatter`s and Stage A counts.
+    private func rebuildScrollBucketsCache() {
+        let dayOrder = cachedAvailableShootingDays
+        guard !dayOrder.isEmpty else {
+            cachedScrollBuckets = []
+            return
+        }
+
+        let clampedSpan = max(1, min(scrollSpanDays, 30))
+        let cal = Calendar.current
+        let shortFormatter = Self.bucketShortFormatter
+        let yearFormatter = Self.bucketYearFormatter
+
+        var buckets: [ImportDateBucket] = []
+        var idx = 0
+
+        while idx < dayOrder.count {
+            let startKey = dayOrder[idx]
+            guard let startDate = ImportGroupingEngine.date(fromDayKey: startKey, calendar: cal) else {
+                let count = cachedPhotoCountByDayKey[startKey] ?? 0
+                buckets.append(
+                    ImportDateBucket(
+                        startDayKey: startKey,
+                        endDayKey: startKey,
+                        displayLabel: startKey,
+                        yearLabel: String(startKey.prefix(4)),
+                        itemCount: count
+                    )
+                )
+                idx += 1
+                continue
+            }
+
+            let windowEndDate = cal.date(byAdding: .day, value: clampedSpan - 1, to: startDate) ?? startDate
+            let windowMaxKey = ImportGroupingEngine.shootingDayString(for: windowEndDate, cutoffHour: 0, calendar: cal)
+
+            var actualEndKey = startKey
+            var actualEndDate = startDate
+            var totalItems = 0
+
+            while idx < dayOrder.count && dayOrder[idx] <= windowMaxKey {
+                let key = dayOrder[idx]
+                actualEndKey = key
+                if let d = ImportGroupingEngine.date(fromDayKey: key, calendar: cal) {
+                    actualEndDate = d
+                }
+                totalItems += cachedPhotoCountByDayKey[key] ?? 0
+                idx += 1
+            }
+
+            let label: String
+            if startKey == actualEndKey {
+                label = shortFormatter.string(from: startDate)
+            } else {
+                label = "\(shortFormatter.string(from: startDate)) – \(shortFormatter.string(from: actualEndDate))"
+            }
+
+            buckets.append(
+                ImportDateBucket(
+                    startDayKey: startKey,
+                    endDayKey: actualEndKey,
+                    displayLabel: label,
+                    yearLabel: yearFormatter.string(from: startDate),
+                    itemCount: totalItems
+                )
+            )
+        }
+
+        cachedScrollBuckets = buckets
+    }
+
+    /// Stage C: Step 1 grid items driven strictly by the settled `committedDateID` or custom date range.
+    private func rebuildFilteredStep1ItemsCache() {
+        switch dateFilterMode {
+        case .dateRoller:
+            guard let committedDateID,
+                  let bucket = cachedScrollBuckets.first(where: { $0.id == committedDateID }) else {
+                cachedFilteredStep1Items = allScannedItems
+                return
+            }
+            let cutoff = dayCutoffHour
+            cachedFilteredStep1Items = allScannedItems.filter { item in
+                let dayKey = cachedDayKeyByItemID[item.id]
+                    ?? ImportGroupingEngine.shootingDayString(for: item.captureDate, cutoffHour: cutoff)
+                return bucket.contains(dayKey: dayKey)
+            }
+
+        case .dateRange:
+            let lo = min(customRangeStart, customRangeEnd)
+            let hi = max(customRangeStart, customRangeEnd)
+            let startKey = ImportGroupingEngine.shootingDayString(for: lo, cutoffHour: 0)
+            let endKey = ImportGroupingEngine.shootingDayString(for: hi, cutoffHour: 0)
+            let cutoff = dayCutoffHour
+            cachedFilteredStep1Items = allScannedItems.filter { item in
+                let key = cachedDayKeyByItemID[item.id]
+                    ?? ImportGroupingEngine.shootingDayString(for: item.captureDate, cutoffHour: cutoff)
+                return key >= startKey && key <= endKey
+            }
+        }
+    }
+
+    /// Stage D: Chronologically sorted selected items and aggregate byte/file totals.
+    private func rebuildSelectionCaches() {
+        let sorted = ImportNamingEngine.sortChronologically(
+            allScannedItems.filter { selectedItemIDs.contains($0.id) }
+        )
+        cachedSelectedItemsChronological = sorted
+
+        var bytes: Int64 = 0
+        var files = 0
+        for item in sorted {
+            bytes += item.totalSizeBytes
+            files += item.allSourceURLs.count
+        }
+        cachedSelectedTotalBytes = bytes
+        cachedSelectedTotalFiles = files
+    }
+
+    /// Stage E (full): Rebuilds group slices from `cachedSelectedItemsChronological` and split boundaries.
+    private func rebuildCurrentGroupsCache() {
+        cachedCurrentGroups = ImportGroupingEngine.buildGroups(
+            items: cachedSelectedItemsChronological,
+            splitIndices: splitIndices,
+            descriptions: groupDescriptions,
+            groupIDs: groupIDs,
+            cutoffHour: dayCutoffHour
+        )
+    }
+
+    /// Stage E (description-only fast path): Refreshes ONLY folder name preview & description for one group
+    /// without re-sorting `selectedItemsChronological` or recomputing `scrollBuckets` / `availableShootingDays`.
+    private func refreshGroupDescriptionInPlace(at groupIndex: Int) {
+        guard cachedCurrentGroups.indices.contains(groupIndex) else {
+            if cachedCurrentGroups.isEmpty && !cachedSelectedItemsChronological.isEmpty {
+                rebuildCurrentGroupsCache()
+            }
+            return
+        }
+        let existing = cachedCurrentGroups[groupIndex]
+        let rawDesc = groupIndex < groupDescriptions.count ? groupDescriptions[groupIndex] : ""
+        let sanitized = ImportGroupingEngine.sanitizeFolderDescription(rawDesc)
+        let folderName = sanitized.isEmpty ? existing.dateRangeLabel : "\(existing.dateRangeLabel) - \(sanitized)"
+        cachedCurrentGroups[groupIndex] = ImportGroupSection(
+            id: existing.id,
+            groupIndex: existing.groupIndex,
+            startIndex: existing.startIndex,
+            endIndex: existing.endIndex,
+            startDayKey: existing.startDayKey,
+            endDayKey: existing.endDayKey,
+            items: existing.items,
+            dateRangeLabel: existing.dateRangeLabel,
+            customDescription: rawDesc,
+            computedFolderName: folderName
+        )
+    }
+
+    private func refreshAllGroupDescriptionsInPlace() {
+        guard !cachedCurrentGroups.isEmpty else {
+            if !cachedSelectedItemsChronological.isEmpty {
+                rebuildCurrentGroupsCache()
+            }
+            return
+        }
+        for groupIndex in cachedCurrentGroups.indices {
+            refreshGroupDescriptionInPlace(at: groupIndex)
+        }
+    }
+
     // MARK: - Step 1: Date Roller, Calendar Counts & Custom Date Range
 
     /// Map of logical shooting day (`YYYY-MM-DD`) to photo count on the scanned source.
     public var photoCountByDayKey: [String: Int] {
-        var counts: [String: Int] = [:]
-        for item in allScannedItems {
-            let key = ImportGroupingEngine.shootingDayString(for: item.captureDate, cutoffHour: dayCutoffHour)
-            counts[key, default: 0] += 1
-        }
-        return counts
+        cachedPhotoCountByDayKey
     }
 
     public var availableShootingDays: [String] {
-        photoCountByDayKey.keys.sorted()
+        cachedAvailableShootingDays
     }
 
     public var scrollBuckets: [ImportDateBucket] {
-        ImportGroupingEngine.buildScrollDateBuckets(
-            for: allScannedItems,
-            cutoffHour: dayCutoffHour,
-            spanDays: scrollSpanDays
-        )
+        cachedScrollBuckets
     }
 
     public func updateScrollSpanDays(_ days: Int) {
         let clamped = min(max(days, 1), 30)
         scrollSpanDays = clamped
         onScrollSpanChanged(clamped)
-        if let rollerDateID, !scrollBuckets.contains(where: { $0.id == rollerDateID }) {
+        if let rollerDateID, !cachedScrollBuckets.contains(where: { $0.id == rollerDateID }) {
             setRollerDateID(nil, immediate: true)
         }
     }
@@ -246,7 +553,7 @@ public final class SDCardImportViewModel: ObservableObject {
 
     /// Steps vertically through `"All Dates"` → bucket 0 → bucket 1 → … (debounced grid commit).
     public func stepScrollBucket(delta: Int) {
-        let buckets = scrollBuckets
+        let buckets = cachedScrollBuckets
         guard !buckets.isEmpty else { return }
         if let currentID = rollerDateID,
            let idx = buckets.firstIndex(where: { $0.id == currentID }) {
@@ -267,7 +574,7 @@ public final class SDCardImportViewModel: ObservableObject {
 
     /// Jumps the Date Roller directly to the bucket containing `dayKey` and commits immediately (from Calendar Popover).
     public func jumpRollerToDayKey(_ dayKey: String) {
-        let buckets = scrollBuckets
+        let buckets = cachedScrollBuckets
         if let exact = buckets.first(where: { $0.contains(dayKey: dayKey) }) {
             dateFilterMode = .dateRoller
             setRollerDateID(exact.id, immediate: true)
@@ -284,67 +591,49 @@ public final class SDCardImportViewModel: ObservableObject {
 
     /// Grid items driven strictly by the settled `committedDateID` (never reloading on transient scroll states).
     public var filteredStep1Items: [ImportPhotoItem] {
-        switch dateFilterMode {
-        case .dateRoller:
-            guard let committedDateID,
-                  let bucket = scrollBuckets.first(where: { $0.id == committedDateID }) else {
-                return allScannedItems
-            }
-            return allScannedItems.filter { item in
-                let dayKey = ImportGroupingEngine.shootingDayString(for: item.captureDate, cutoffHour: dayCutoffHour)
-                return bucket.contains(dayKey: dayKey)
-            }
-
-        case .dateRange:
-            let lo = min(customRangeStart, customRangeEnd)
-            let hi = max(customRangeStart, customRangeEnd)
-            let startKey = ImportGroupingEngine.shootingDayString(for: lo, cutoffHour: 0)
-            let endKey = ImportGroupingEngine.shootingDayString(for: hi, cutoffHour: 0)
-            return allScannedItems.filter { item in
-                let key = ImportGroupingEngine.shootingDayString(for: item.captureDate, cutoffHour: dayCutoffHour)
-                return key >= startKey && key <= endKey
-            }
-        }
+        cachedFilteredStep1Items
     }
 
     public var selectedItemsChronological: [ImportPhotoItem] {
-        ImportNamingEngine.sortChronologically(
-            allScannedItems.filter { selectedItemIDs.contains($0.id) }
-        )
+        cachedSelectedItemsChronological
     }
 
     public var selectedTotalBytes: Int64 {
-        selectedItemsChronological.reduce(0) { $0 + $1.totalSizeBytes }
+        cachedSelectedTotalBytes
     }
 
     public var selectedTotalFiles: Int {
-        selectedItemsChronological.reduce(0) { $0 + $1.allSourceURLs.count }
+        cachedSelectedTotalFiles
     }
 
     public func selectAllVisible() {
-        for item in filteredStep1Items {
-            selectedItemIDs.insert(item.id)
+        var updated = selectedItemIDs
+        for item in cachedFilteredStep1Items {
+            updated.insert(item.id)
         }
+        selectedItemIDs = updated
     }
 
     public func deselectAllVisible() {
-        for item in filteredStep1Items {
-            selectedItemIDs.remove(item.id)
+        var updated = selectedItemIDs
+        for item in cachedFilteredStep1Items {
+            updated.remove(item.id)
         }
+        selectedItemIDs = updated
     }
 
     public func selectOnlyVisible() {
-        selectedItemIDs = Set(filteredStep1Items.map(\.id))
+        selectedItemIDs = Set(cachedFilteredStep1Items.map(\.id))
     }
 
     /// Clears every selected photo across ALL dates in the current import session regardless of active filter.
     public func clearAllSelected() {
-        selectedItemIDs.removeAll()
+        selectedItemIDs = []
         lastClickedItemID = nil
     }
 
     public func handleItemClick(_ item: ImportPhotoItem, isShiftHeld: Bool, isCommandHeld: Bool) {
-        let visible = filteredStep1Items
+        let visible = cachedFilteredStep1Items
         if isShiftHeld,
            let anchorID = lastClickedItemID,
            let startIdx = visible.firstIndex(where: { $0.id == anchorID }),
@@ -352,13 +641,15 @@ public final class SDCardImportViewModel: ObservableObject {
             let lo = min(startIdx, endIdx)
             let hi = max(startIdx, endIdx)
             let shouldSelect = !selectedItemIDs.contains(item.id)
+            var updated = selectedItemIDs
             for idx in lo...hi {
                 if shouldSelect {
-                    selectedItemIDs.insert(visible[idx].id)
+                    updated.insert(visible[idx].id)
                 } else {
-                    selectedItemIDs.remove(visible[idx].id)
+                    updated.remove(visible[idx].id)
                 }
             }
+            selectedItemIDs = updated
         } else {
             if selectedItemIDs.contains(item.id) {
                 selectedItemIDs.remove(item.id)
@@ -379,32 +670,34 @@ public final class SDCardImportViewModel: ObservableObject {
 
     public func updateDayCutoffHour(_ hour: Int) {
         let clamped = min(max(hour, 0), 12)
-        dayCutoffHour = clamped
+        withBatchCacheUpdate {
+            dayCutoffHour = clamped
+        }
+        rebuildDayKeyCaches()
+        rebuildScrollBucketsCache()
+        rebuildFilteredStep1ItemsCache()
         onDayCutoffChanged(clamped)
-        if let rollerDateID, !scrollBuckets.contains(where: { $0.id == rollerDateID }) {
+        if let rollerDateID, !cachedScrollBuckets.contains(where: { $0.id == rollerDateID }) {
             setRollerDateID(nil, immediate: true)
         }
         rebuildDefaultGroupsFromSelection()
     }
 
     public func rebuildDefaultGroupsFromSelection() {
-        let selected = selectedItemsChronological
+        let selected = cachedSelectedItemsChronological
         let defaults = ImportGroupingEngine.defaultSplitIndices(for: selected, cutoffHour: dayCutoffHour)
         let groupCount = defaults.count + 1
-        splitIndices = defaults
-        groupDescriptions = Array(repeating: "", count: groupCount)
-        groupIDs = (0..<groupCount).map { _ in UUID() }
+        withBatchCacheUpdate {
+            splitIndices = defaults
+            groupDescriptions = Array(repeating: "", count: groupCount)
+            groupIDs = (0..<groupCount).map { _ in UUID() }
+        }
         collapsedGroupIDs.removeAll()
+        rebuildCurrentGroupsCache()
     }
 
     public var currentGroups: [ImportGroupSection] {
-        ImportGroupingEngine.buildGroups(
-            items: selectedItemsChronological,
-            splitIndices: splitIndices,
-            descriptions: groupDescriptions,
-            groupIDs: groupIDs,
-            cutoffHour: dayCutoffHour
-        )
+        cachedCurrentGroups
     }
 
     public func toggleGroupCollapsed(_ groupID: UUID) {
@@ -416,7 +709,7 @@ public final class SDCardImportViewModel: ObservableObject {
     }
 
     public func collapseAllGroups() {
-        collapsedGroupIDs = Set(currentGroups.map(\.id))
+        collapsedGroupIDs = Set(cachedCurrentGroups.map(\.id))
     }
 
     public func expandAllGroups() {
@@ -436,50 +729,59 @@ public final class SDCardImportViewModel: ObservableObject {
     }
 
     public func setDescription(_ text: String, forGroupIndex groupIndex: Int) {
+        isUpdatingSingleGroupDescription = true
         while groupDescriptions.count <= groupIndex {
             groupDescriptions.append("")
         }
         groupDescriptions[groupIndex] = text
+        isUpdatingSingleGroupDescription = false
+        refreshGroupDescriptionInPlace(at: groupIndex)
     }
 
     public func splitBefore(globalItemIndex: Int) {
-        let total = selectedItemsChronological.count
+        let total = cachedSelectedItemsChronological.count
         guard globalItemIndex > 0, globalItemIndex < total else { return }
         guard !splitIndices.contains(globalItemIndex) else { return }
 
         let insertPos = splitIndices.firstIndex(where: { $0 > globalItemIndex }) ?? splitIndices.count
-        splitIndices.insert(globalItemIndex, at: insertPos)
-        let descPos = min(insertPos + 1, groupDescriptions.count)
-        groupDescriptions.insert("", at: descPos)
-        let idPos = min(insertPos + 1, groupIDs.count)
-        groupIDs.insert(UUID(), at: idPos)
+        withBatchCacheUpdate {
+            splitIndices.insert(globalItemIndex, at: insertPos)
+            let descPos = min(insertPos + 1, groupDescriptions.count)
+            groupDescriptions.insert("", at: descPos)
+            let idPos = min(insertPos + 1, groupIDs.count)
+            groupIDs.insert(UUID(), at: idPos)
+        }
         collapsedGroupIDs.removeAll()
+        rebuildCurrentGroupsCache()
     }
 
     public func mergeSeparator(at separatorIndex: Int) {
         guard splitIndices.indices.contains(separatorIndex) else { return }
-        splitIndices.remove(at: separatorIndex)
+        withBatchCacheUpdate {
+            splitIndices.remove(at: separatorIndex)
 
-        let upperIdx = separatorIndex
-        let lowerIdx = separatorIndex + 1
-        if groupDescriptions.indices.contains(lowerIdx) {
-            let lowerDesc = groupDescriptions.remove(at: lowerIdx)
-            if groupDescriptions.indices.contains(upperIdx),
-               groupDescriptions[upperIdx].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               !lowerDesc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                groupDescriptions[upperIdx] = lowerDesc
+            let upperIdx = separatorIndex
+            let lowerIdx = separatorIndex + 1
+            if groupDescriptions.indices.contains(lowerIdx) {
+                let lowerDesc = groupDescriptions.remove(at: lowerIdx)
+                if groupDescriptions.indices.contains(upperIdx),
+                   groupDescriptions[upperIdx].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   !lowerDesc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    groupDescriptions[upperIdx] = lowerDesc
+                }
+            }
+            if groupIDs.indices.contains(lowerIdx) {
+                let removedID = groupIDs.remove(at: lowerIdx)
+                collapsedGroupIDs.remove(removedID)
             }
         }
-        if groupIDs.indices.contains(lowerIdx) {
-            let removedID = groupIDs.remove(at: lowerIdx)
-            collapsedGroupIDs.remove(removedID)
-        }
         collapsedGroupIDs.removeAll()
+        rebuildCurrentGroupsCache()
     }
 
     public func moveSeparator(at separatorIndex: Int, toGlobalIndex proposedIndex: Int) {
         guard splitIndices.indices.contains(separatorIndex) else { return }
-        let total = selectedItemsChronological.count
+        let total = cachedSelectedItemsChronological.count
         let minAllowed = (separatorIndex == 0 ? 1 : splitIndices[separatorIndex - 1] + 1)
         let maxAllowed = (separatorIndex == splitIndices.count - 1 ? total - 1 : splitIndices[separatorIndex + 1] - 1)
         guard minAllowed <= maxAllowed else { return }

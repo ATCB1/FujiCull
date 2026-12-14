@@ -5,18 +5,60 @@ import SwiftUI
 
 @MainActor
 public final class FinalLibraryViewModel: ObservableObject {
-    @Published public var allItems: [LibraryPhotoItem] = []
+    @Published public var allItems: [LibraryPhotoItem] = [] {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildDerivedCaches(itemsChanged: true)
+            }
+        }
+    }
     @Published public var isScanning: Bool = false
     @Published public var discoveredCount: Int = 0
     @Published public var lastScannedRootPath: String?
 
     // Filters & Display
-    @Published public var miscFilter: LibraryMiscFilter = .all
-    @Published public var datePreset: LibraryDatePreset = .allTime
-    @Published public var customStartDate: Date = Calendar.current.date(byAdding: .month, value: -1, to: Date()) ?? Date()
-    @Published public var customEndDate: Date = Date()
-    @Published public var searchQuery: String = ""
-    @Published public var sortNewestFirst: Bool = true
+    @Published public var miscFilter: LibraryMiscFilter = .all {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildDerivedCaches(itemsChanged: false)
+            }
+        }
+    }
+    @Published public var datePreset: LibraryDatePreset = .allTime {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildDerivedCaches(itemsChanged: false)
+            }
+        }
+    }
+    @Published public var customStartDate: Date = Calendar.current.date(byAdding: .month, value: -1, to: Date()) ?? Date() {
+        didSet {
+            if !isBatchUpdatingCaches && datePreset == .customRange {
+                rebuildDerivedCaches(itemsChanged: false)
+            }
+        }
+    }
+    @Published public var customEndDate: Date = Date() {
+        didSet {
+            if !isBatchUpdatingCaches && datePreset == .customRange {
+                rebuildDerivedCaches(itemsChanged: false)
+            }
+        }
+    }
+    @Published public var searchQuery: String = "" {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildDerivedCaches(itemsChanged: false)
+            }
+        }
+    }
+    @Published public var sortNewestFirst: Bool = true {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildDerivedCaches(itemsChanged: false)
+            }
+        }
+    }
     @Published public var thumbnailWidth: Double = 200
 
     // Lightbox Detail View (with full Zoom/Pan down to 50% Fit + Lazy 1:1 Full-Res Decode)
@@ -30,6 +72,24 @@ public final class FinalLibraryViewModel: ObservableObject {
     @Published public var isFilmstripVisible: Bool = true
     public var activeLightboxFitScale: CGFloat = 0.4
 
+    // MARK: - Memoized Derived Caches
+    private static let sectionDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .full
+        formatter.timeStyle = .none
+        return formatter
+    }()
+
+    private var isBatchUpdatingCaches: Bool = false
+    private var hasInitializedCustomDateRange: Bool = false
+    private var cachedFilteredItems: [LibraryPhotoItem] = []
+    private var cachedGroupedSections: [LibraryDateSection] = []
+    private var cachedPhotoCountByDayKey: [String: Int] = [:]
+    private var cachedFinalOnlyCount: Int = 0
+    private var cachedMiscOnlyCount: Int = 0
+    private var cachedAllItemByID: [String: LibraryPhotoItem] = [:]
+    private var cachedFilteredIndexByID: [String: Int] = [:]
+
     public let imagePipeline: ImageCachePipeline
     private let scanner: FinalLibraryScanner
     private let metadataParser: MetadataParser
@@ -37,6 +97,8 @@ public final class FinalLibraryViewModel: ObservableObject {
     private var scanTask: Task<Void, Never>?
     private var lightboxLoadTask: Task<Void, Never>?
     private var lightboxFullResTask: Task<Void, Never>?
+    private var lightboxFullResDebounceTask: Task<Void, Never>?
+    private let lightboxFullResDebounceNanoseconds: UInt64 = 120_000_000
 
     public init(
         imagePipeline: ImageCachePipeline,
@@ -54,6 +116,7 @@ public final class FinalLibraryViewModel: ObservableObject {
         guard let finalRoot else {
             allItems = []
             lastScannedRootPath = nil
+            hasInitializedCustomDateRange = false
             return
         }
         let path = PathMirrorService.canonicalDirectoryURL(finalRoot).path
@@ -68,10 +131,14 @@ public final class FinalLibraryViewModel: ObservableObject {
         guard let finalRoot else {
             allItems = []
             lastScannedRootPath = nil
+            hasInitializedCustomDateRange = false
             isScanning = false
             return
         }
         let canonicalPath = PathMirrorService.canonicalDirectoryURL(finalRoot).path
+        if lastScannedRootPath != canonicalPath {
+            hasInitializedCustomDateRange = false
+        }
         lastScannedRootPath = canonicalPath
         isScanning = true
         discoveredCount = 0
@@ -84,38 +151,79 @@ public final class FinalLibraryViewModel: ObservableObject {
                 }
             }
             guard !Task.isCancelled, let self else { return }
-            self.allItems = scanned
-            self.isScanning = false
+            self.withBatchCacheUpdate(itemsChanged: true) {
+                self.allItems = scanned
 
-            // Initialize custom range nicely to actual library date span when first scanned
-            if let oldest = scanned.map(\.captureDate).min(),
-               let newest = scanned.map(\.captureDate).max() {
-                self.customStartDate = oldest
-                self.customEndDate = newest
+                // Initialize custom date range ONLY on first load (or after resetFilters() / root switch),
+                // preserving the user's chosen range across Cmd+R refreshes.
+                if !self.hasInitializedCustomDateRange,
+                   let oldest = scanned.map(\.captureDate).min(),
+                   let newest = scanned.map(\.captureDate).max() {
+                    self.customStartDate = oldest
+                    self.customEndDate = newest
+                    self.hasInitializedCustomDateRange = true
+                }
+            }
+            self.isScanning = false
+        }
+    }
+
+    public func resetFilters() {
+        withBatchCacheUpdate(itemsChanged: false) {
+            miscFilter = .all
+            datePreset = .allTime
+            searchQuery = ""
+            if let oldest = allItems.map(\.captureDate).min(),
+               let newest = allItems.map(\.captureDate).max() {
+                customStartDate = oldest
+                customEndDate = newest
+                hasInitializedCustomDateRange = true
+            } else {
+                customStartDate = Calendar.current.date(byAdding: .month, value: -1, to: Date()) ?? Date()
+                customEndDate = Date()
+                hasInitializedCustomDateRange = false
             }
         }
     }
 
-    // MARK: - Counts & Filtering
+    // MARK: - Counts, Filtering & Memoized Derived Caches
 
-    public var totalFinalOnlyCount: Int {
-        allItems.reduce(into: 0) { if !$1.isMisc { $0 += 1 } }
-    }
-
-    public var totalMiscOnlyCount: Int {
-        allItems.reduce(into: 0) { if $1.isMisc { $0 += 1 } }
-    }
-
-    /// Map of calendar day key (`YYYY-MM-DD`) to count of photos in the Final Library (for calendar photo dots).
-    public var photoCountByDayKey: [String: Int] {
-        var counts: [String: Int] = [:]
-        for item in allItems {
-            counts[item.dayKey, default: 0] += 1
+    private func withBatchCacheUpdate(itemsChanged: Bool, _ body: () -> Void) {
+        let wasBatching = isBatchUpdatingCaches
+        isBatchUpdatingCaches = true
+        body()
+        isBatchUpdatingCaches = wasBatching
+        if !wasBatching {
+            rebuildDerivedCaches(itemsChanged: itemsChanged)
         }
-        return counts
     }
 
-    public var filteredItems: [LibraryPhotoItem] {
+    private func rebuildDerivedCaches(itemsChanged: Bool = true) {
+        if itemsChanged {
+            var finalCount = 0
+            var miscCount = 0
+            var dayCounts: [String: Int] = [:]
+            var itemByID: [String: LibraryPhotoItem] = [:]
+            itemByID.reserveCapacity(allItems.count)
+
+            for item in allItems {
+                if item.isMisc {
+                    miscCount += 1
+                } else {
+                    finalCount += 1
+                }
+                dayCounts[item.dayKey, default: 0] += 1
+                if itemByID[item.id] == nil {
+                    itemByID[item.id] = item
+                }
+            }
+
+            cachedFinalOnlyCount = finalCount
+            cachedMiscOnlyCount = miscCount
+            cachedPhotoCountByDayKey = dayCounts
+            cachedAllItemByID = itemByID
+        }
+
         let cal = Calendar.current
         let now = Date()
         let needle = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -164,25 +272,33 @@ public final class FinalLibraryViewModel: ObservableObject {
             return true
         }
 
-        return filtered.sorted { lhs, rhs in
+        let sorted = filtered.sorted { lhs, rhs in
             if lhs.captureDate != rhs.captureDate {
                 return sortNewestFirst ? (lhs.captureDate > rhs.captureDate) : (lhs.captureDate < rhs.captureDate)
             }
             return lhs.fileName.localizedStandardCompare(rhs.fileName) == .orderedAscending
         }
-    }
 
-    public var groupedSections: [LibraryDateSection] {
-        let items = filteredItems
-        guard !items.isEmpty else { return [] }
+        cachedFilteredItems = sorted
 
-        let displayFormatter = DateFormatter()
-        displayFormatter.dateStyle = .full
-        displayFormatter.timeStyle = .none
+        var filteredIdxByID: [String: Int] = [:]
+        filteredIdxByID.reserveCapacity(sorted.count)
+        for (idx, item) in sorted.enumerated() {
+            if filteredIdxByID[item.id] == nil {
+                filteredIdxByID[item.id] = idx
+            }
+        }
+        cachedFilteredIndexByID = filteredIdxByID
 
+        guard !sorted.isEmpty else {
+            cachedGroupedSections = []
+            return
+        }
+
+        let displayFormatter = Self.sectionDateFormatter
         var sections: [LibraryDateSection] = []
-        var currentKey = items[0].dayKey
-        var currentBucket: [LibraryPhotoItem] = [items[0]]
+        var currentKey = sorted[0].dayKey
+        var currentBucket: [LibraryPhotoItem] = [sorted[0]]
 
         func flushBucket() {
             guard let first = currentBucket.first else { return }
@@ -197,7 +313,7 @@ public final class FinalLibraryViewModel: ObservableObject {
             )
         }
 
-        for item in items.dropFirst() {
+        for item in sorted.dropFirst() {
             if item.dayKey == currentKey {
                 currentBucket.append(item)
             } else {
@@ -207,15 +323,38 @@ public final class FinalLibraryViewModel: ObservableObject {
             }
         }
         flushBucket()
-        return sections
+        cachedGroupedSections = sections
+    }
+
+    public var totalFinalOnlyCount: Int {
+        cachedFinalOnlyCount
+    }
+
+    public var totalMiscOnlyCount: Int {
+        cachedMiscOnlyCount
+    }
+
+    /// Map of calendar day key (`YYYY-MM-DD`) to count of photos in the Final Library (for calendar photo dots).
+    public var photoCountByDayKey: [String: Int] {
+        cachedPhotoCountByDayKey
+    }
+
+    public var filteredItems: [LibraryPhotoItem] {
+        cachedFilteredItems
+    }
+
+    public var groupedSections: [LibraryDateSection] {
+        cachedGroupedSections
     }
 
     // MARK: - Lightbox Viewer
 
     public var currentLightboxItem: LibraryPhotoItem? {
         guard let lightboxItemID else { return nil }
-        return filteredItems.first(where: { $0.id == lightboxItemID })
-            ?? allItems.first(where: { $0.id == lightboxItemID })
+        if let idx = cachedFilteredIndexByID[lightboxItemID], cachedFilteredItems.indices.contains(idx) {
+            return cachedFilteredItems[idx]
+        }
+        return cachedAllItemByID[lightboxItemID]
     }
 
     public var lightboxZoomDisplayLabel: String {
@@ -239,37 +378,76 @@ public final class FinalLibraryViewModel: ObservableObject {
     }
 
     public func updateLightboxTransform(_ transform: ViewportTransform) {
-        lightboxTransform = transform
-        triggerLazyLightboxFullResIfNeeded()
+        applyLightboxTransform(transform, immediateFullRes: false)
     }
 
     public func zoomInLightbox() {
         let next = lightboxTransform.zoomedIn(fitScale: activeLightboxFitScale)
-        updateLightboxTransform(next)
+        applyLightboxTransform(next, immediateFullRes: false)
     }
 
     public func zoomOutLightbox() {
         let next = lightboxTransform.zoomedOut(fitScale: activeLightboxFitScale)
-        updateLightboxTransform(next)
+        applyLightboxTransform(next, immediateFullRes: false)
     }
 
     public func toggleLightboxFitAndOneToOne() {
         let target: ViewportTransform = lightboxTransform.isFitToView ? .oneToOne : .fit
-        updateLightboxTransform(target)
+        applyLightboxTransform(target, immediateFullRes: true)
     }
 
     public func resetLightboxZoomToFit() {
-        updateLightboxTransform(.fit)
+        applyLightboxTransform(.fit, immediateFullRes: false)
+    }
+
+    private func applyLightboxTransform(_ transform: ViewportTransform, immediateFullRes: Bool) {
+        lightboxTransform = transform
+        triggerLazyLightboxFullResIfNeeded(immediate: immediateFullRes)
     }
 
     private func cancelInFlightLightboxFullRes() {
+        lightboxFullResDebounceTask?.cancel()
+        lightboxFullResDebounceTask = nil
         lightboxFullResTask?.cancel()
         lightboxFullResTask = nil
         isUpgradingLightboxFullRes = false
         imagePipeline.cancelInFlightFullResolutionDecodes()
     }
 
-    private func triggerLazyLightboxFullResIfNeeded() {
+    private func lightboxNeedsFullResUpgrade() -> Bool {
+        guard currentLightboxItem != nil,
+              let decoded = lightboxDecodedImage,
+              !decoded.coversFullResolution,
+              !lightboxTransform.isFitToView,
+              lightboxFullResTask == nil else {
+            return false
+        }
+        let renderedPixelWidth = decoded.nativePixelSize.width * lightboxTransform.scale
+        return renderedPixelWidth > CGFloat(decoded.image.width) * 1.05
+    }
+
+    private func triggerLazyLightboxFullResIfNeeded(immediate: Bool = false) {
+        lightboxFullResDebounceTask?.cancel()
+        lightboxFullResDebounceTask = nil
+
+        guard lightboxNeedsFullResUpgrade() else { return }
+
+        if immediate {
+            performLazyLightboxFullResIfNeeded()
+            return
+        }
+
+        let expectedID = lightboxItemID
+        let debounceNs = lightboxFullResDebounceNanoseconds
+        lightboxFullResDebounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: debounceNs)
+            guard !Task.isCancelled, let self, self.lightboxItemID == expectedID else { return }
+            self.lightboxFullResDebounceTask = nil
+            self.performLazyLightboxFullResIfNeeded()
+        }
+    }
+
+    private func performLazyLightboxFullResIfNeeded() {
         guard let item = currentLightboxItem,
               let decoded = lightboxDecodedImage,
               !decoded.coversFullResolution,
@@ -319,17 +497,17 @@ public final class FinalLibraryViewModel: ObservableObject {
     }
 
     public func selectPreviousLightbox() {
-        let list = filteredItems
+        let list = cachedFilteredItems
         guard let id = lightboxItemID,
-              let idx = list.firstIndex(where: { $0.id == id }),
+              let idx = cachedFilteredIndexByID[id],
               idx > 0 else { return }
         openLightbox(for: list[idx - 1])
     }
 
     public func selectNextLightbox() {
-        let list = filteredItems
+        let list = cachedFilteredItems
         guard let id = lightboxItemID,
-              let idx = list.firstIndex(where: { $0.id == id }),
+              let idx = cachedFilteredIndexByID[id],
               idx + 1 < list.count else { return }
         openLightbox(for: list[idx + 1])
     }
@@ -339,7 +517,7 @@ public final class FinalLibraryViewModel: ObservableObject {
     }
 
     public func openFirstFilteredInLightboxIfNeeded() {
-        if lightboxItemID == nil, let first = filteredItems.first {
+        if lightboxItemID == nil, let first = cachedFilteredItems.first {
             openLightbox(for: first)
         }
     }
@@ -394,7 +572,7 @@ public final class FinalLibraryViewModel: ObservableObject {
             guard !Task.isCancelled, let self, self.lightboxItemID == expectedID else { return }
             if let decoded {
                 self.lightboxDecodedImage = decoded
-                self.triggerLazyLightboxFullResIfNeeded()
+                self.triggerLazyLightboxFullResIfNeeded(immediate: true)
             }
             self.lightboxMetadata = meta
             self.isLoadingLightboxImage = false

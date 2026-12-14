@@ -14,21 +14,51 @@ public final class CullingViewModel: ObservableObject {
 
     // MARK: - Unified EDITING/ Workspace & Scanned Pairs
     /// All photo pairs discovered across the entire configured `EDITING/` root (excluding `EDITING/jpegs/`).
-    @Published public var allWorkspacePairs: [PhotoPair] = []
+    @Published public var allWorkspacePairs: [PhotoPair] = [] {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildWorkspacePairIndex()
+            }
+        }
+    }
     /// Relative folder paths selected in the Editing sidebar (`[]` = All Editing Folders).
     @Published public var selectedFolderPaths: Set<String> = []
     @Published public var showEditingFolderSidebar: Bool = true
     /// Optional browse filter inside the unified Editing workspace (`All` vs `JPEGs`).
     @Published public var editingMediaFilter: EditingMediaFilter = .all
     /// Pairs visible in the current folder scope + media filter (drives filmstrip, gallery, and viewer).
-    @Published public var pairs: [PhotoPair] = []
+    @Published public var pairs: [PhotoPair] = [] {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildDerivedCaches()
+            }
+        }
+    }
     @Published public var selectedPairID: String?
 
     // MARK: - Staged Flagging, Confirmed Keep Both, Filtering & Undo
-    @Published public var decisions: [String: CullFlag] = [:]
+    @Published public var decisions: [String: CullFlag] = [:] {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildDerivedCaches()
+            }
+        }
+    }
     /// Pair IDs whose `Keep Both` decision was previously executed and persisted in `.cull_state.json`.
-    @Published public var confirmedKeepBothIDs: Set<String> = []
-    @Published public var activeFilter: FilmstripFilter = .all
+    @Published public var confirmedKeepBothIDs: Set<String> = [] {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildDerivedCaches()
+            }
+        }
+    }
+    @Published public var activeFilter: FilmstripFilter = .all {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildDerivedCaches()
+            }
+        }
+    }
     @Published public var autoAdvanceOnFlag: Bool = true
     @Published public var isFilmstripExpanded: Bool = true
     @Published public private(set) var undoStack: [FlagUndoRecord] = []
@@ -89,8 +119,20 @@ public final class CullingViewModel: ObservableObject {
     // MARK: - Phase 2: Gallery View & Burst Grouping
     @Published public var isGalleryMode: Bool = false
     @Published public var burstGroups: [BurstGroup] = []
-    @Published public var burstGroupByPairID: [String: BurstGroup] = [:]
-    @Published public var collapsedBurstIDs: Set<String> = []
+    @Published public var burstGroupByPairID: [String: BurstGroup] = [:] {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildDerivedCaches()
+            }
+        }
+    }
+    @Published public var collapsedBurstIDs: Set<String> = [] {
+        didSet {
+            if !isBatchUpdatingCaches {
+                rebuildDerivedCaches()
+            }
+        }
+    }
     public var galleryColumnCount: Int = 4
 
     // MARK: - Viewer Modes & Layout
@@ -126,9 +168,26 @@ public final class CullingViewModel: ObservableObject {
     @Published public var mergeTargetSummaries: [ShootFolderSummary] = []
     @Published public var mergeSuggestedDateRange: (start: String, end: String)?
     @Published public var isRefreshingWorkspace: Bool = false
+    @Published public var isLoadingWorkspace: Bool = false
+    @Published public var cacheGeneration: Int = 0
     @Published public var focusResignCounter: Int = 0
     @Published public var alertMessage: String?
     @Published public var hudMessage: String?
+
+    // MARK: - Memoized Hot-Path Derived Caches (O(1) Reads, Single O(N) Rebuild)
+    private var isBatchUpdatingCaches: Bool = false
+    private var workspacePairByID: [String: PhotoPair] = [:]
+    private var workspacePairIDsByFolderPath: [String: Set<String>] = [:]
+    private var pairByID: [String: PhotoPair] = [:]
+    private var pairIndexByID: [String: Int] = [:]
+    private var cachedFilteredPairs: [PhotoPair] = []
+    private var filteredIndexByID: [String: Int] = [:]
+    private var cachedGalleryDisplayItems: [GalleryDisplayItem] = []
+    private var galleryIndexByID: [String: Int] = [:]
+    private var cachedFlagCounts: [CullFlag: Int] = [:]
+    private var cachedFilterCounts: [FilmstripFilter: Int] = [:]
+    private var cachedPendingActionCount: Int = 0
+    private var cachedPendingByFolder: [String: Int] = [:]
 
     // MARK: - Dependencies
     public let bookmarkStore: BookmarkStore
@@ -142,20 +201,28 @@ public final class CullingViewModel: ObservableObject {
     public let libraryViewModel: FinalLibraryViewModel
 
     private var refreshTask: Task<Void, Never>?
+    private var workspaceLoadTask: Task<Void, Never>?
+    private var workspaceLoadToken: Int = 0
+    private var candidateFoldersTask: Task<Void, Never>?
+    private var sheetPrepTask: Task<Void, Never>?
 
     private var rawProxyLoadTask: Task<Void, Never>?
     private var jpegProxyLoadTask: Task<Void, Never>?
     private var rawFullResTask: Task<Void, Never>?
     private var jpegFullResTask: Task<Void, Never>?
+    private var fullResDebounceTask: Task<Void, Never>?
+    private let fullResDebounceNanoseconds: UInt64 = 120_000_000
     private var metadataLoadTask: Task<Void, Never>?
     private var burstScanTask: Task<Void, Never>?
     private var previewBuildTask: Task<Void, Never>?
     private var hudDismissTask: Task<Void, Never>?
     private var metadataCache: [String: PhotoMetadata] = [:]
-    private var keyMonitor: Any?
+    private var burstMetadataCache: [String: PhotoMetadata] = [:]
+    private var lastNavigationDirection: Int = 1
+    private nonisolated(unsafe) var keyMonitor: Any?
     private weak var primaryWindow: NSWindow?
-    private var enterFullScreenObserver: NSObjectProtocol?
-    private var exitFullScreenObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var enterFullScreenObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var exitFullScreenObserver: NSObjectProtocol?
     private var pendingSystemFullScreenRequest: Bool = false
 
     public init(
@@ -226,8 +293,188 @@ public final class CullingViewModel: ObservableObject {
         self.finalRoot = bookmarkStore.loadFinalRoot()
 
         if self.editingRoot != nil {
-            loadEditingWorkspace(preservingSelection: false)
+            loadEditingWorkspaceAsync(preservingSelection: false)
         }
+    }
+
+    deinit {
+        if let obs = enterFullScreenObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = exitFullScreenObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    // MARK: - Memoized Derived Cache Rebuilders
+
+    private func withBatchCacheUpdate(workspaceChanged: Bool = false, _ body: () -> Void) {
+        let wasBatching = isBatchUpdatingCaches
+        isBatchUpdatingCaches = true
+        body()
+        isBatchUpdatingCaches = wasBatching
+        if !wasBatching {
+            if workspaceChanged {
+                rebuildWorkspacePairIndex()
+            }
+            rebuildDerivedCaches()
+        }
+    }
+
+    private func rebuildWorkspacePairIndex() {
+        var newByID: [String: PhotoPair] = [:]
+        newByID.reserveCapacity(allWorkspacePairs.count)
+        var newIDsByFolder: [String: Set<String>] = [:]
+        var canonicalByRawPath: [String: String] = [:]
+
+        for pair in allWorkspacePairs {
+            if newByID[pair.id] == nil {
+                newByID[pair.id] = pair
+            }
+            if let folderURL = pair.shootFolderURL {
+                let rawPath = folderURL.path
+                let canonicalPath: String
+                if let cached = canonicalByRawPath[rawPath] {
+                    canonicalPath = cached
+                } else {
+                    let resolved = PathMirrorService.canonicalDirectoryURL(folderURL).path
+                    canonicalByRawPath[rawPath] = resolved
+                    canonicalPath = resolved
+                }
+                newIDsByFolder[canonicalPath, default: []].insert(pair.id)
+            }
+        }
+
+        workspacePairByID = newByID
+        workspacePairIDsByFolderPath = newIDsByFolder
+    }
+
+    private func rebuildDerivedCaches() {
+        var newPairByID: [String: PhotoPair] = [:]
+        newPairByID.reserveCapacity(pairs.count)
+        var newPairIndexByID: [String: Int] = [:]
+        newPairIndexByID.reserveCapacity(pairs.count)
+
+        var newFilteredPairs: [PhotoPair] = []
+        newFilteredPairs.reserveCapacity(activeFilter == .all ? pairs.count : min(pairs.count, 64))
+        var newFilteredIndexByID: [String: Int] = [:]
+        newFilteredIndexByID.reserveCapacity(activeFilter == .all ? pairs.count : min(pairs.count, 64))
+
+        var newGalleryItems: [GalleryDisplayItem] = []
+        newGalleryItems.reserveCapacity(activeFilter == .all ? pairs.count : min(pairs.count, 64))
+        var newGalleryIndexByID: [String: Int] = [:]
+        newGalleryIndexByID.reserveCapacity(activeFilter == .all ? pairs.count : min(pairs.count, 64))
+        var emittedCollapsedBursts: Set<String> = []
+
+        var newFlagCounts: [CullFlag: Int] = [:]
+        var newFilterCounts: [FilmstripFilter: Int] = [
+            .all: pairs.count
+        ]
+        var newPendingActionCount = 0
+
+        for (index, pair) in pairs.enumerated() {
+            let id = pair.id
+            let isFirstOccurrence = (newPairByID[id] == nil)
+            if isFirstOccurrence {
+                newPairByID[id] = pair
+                newPairIndexByID[id] = index
+            }
+
+            let staged = decisions[id]
+            let effectiveFlag: CullFlag? = staged ?? (confirmedKeepBothIDs.contains(id) ? .keepBoth : nil)
+
+            if isFirstOccurrence, let staged {
+                newPendingActionCount += 1
+                newFlagCounts[staged, default: 0] += 1
+            }
+
+            if effectiveFlag == nil {
+                newFilterCounts[.unreviewed, default: 0] += 1
+            } else if effectiveFlag == .keepBoth {
+                newFilterCounts[.keepBoth, default: 0] += 1
+            }
+
+            if activeFilter == .all || activeFilter.matches(flag: effectiveFlag) {
+                let filteredIdx = newFilteredPairs.count
+                newFilteredPairs.append(pair)
+                if newFilteredIndexByID[id] == nil {
+                    newFilteredIndexByID[id] = filteredIdx
+                }
+
+                if let burst = burstGroupByPairID[id] {
+                    if collapsedBurstIDs.contains(burst.id) {
+                        if emittedCollapsedBursts.insert(burst.id).inserted {
+                            let gIdx = newGalleryItems.count
+                            newGalleryItems.append(
+                                GalleryDisplayItem(
+                                    pair: pair,
+                                    burstGroup: burst,
+                                    isCollapsedBurstStack: true,
+                                    burstPositionIndex: burst.position(of: id)
+                                )
+                            )
+                            if newGalleryIndexByID[id] == nil {
+                                newGalleryIndexByID[id] = gIdx
+                            }
+                        }
+                    } else {
+                        let gIdx = newGalleryItems.count
+                        newGalleryItems.append(
+                            GalleryDisplayItem(
+                                pair: pair,
+                                burstGroup: burst,
+                                isCollapsedBurstStack: false,
+                                burstPositionIndex: burst.position(of: id)
+                            )
+                        )
+                        if newGalleryIndexByID[id] == nil {
+                            newGalleryIndexByID[id] = gIdx
+                        }
+                    }
+                } else {
+                    let gIdx = newGalleryItems.count
+                    newGalleryItems.append(
+                        GalleryDisplayItem(
+                            pair: pair,
+                            burstGroup: nil,
+                            isCollapsedBurstStack: false,
+                            burstPositionIndex: nil
+                        )
+                    )
+                    if newGalleryIndexByID[id] == nil {
+                        newGalleryIndexByID[id] = gIdx
+                    }
+                }
+            }
+        }
+
+        newFilterCounts[.keepRAW] = newFlagCounts[.keepRAW] ?? 0
+        newFilterCounts[.keepJPEG] = newFlagCounts[.keepJPEG] ?? 0
+        newFilterCounts[.keepJPEGMisc] = newFlagCounts[.keepJPEGMisc] ?? 0
+        newFilterCounts[.keepRAWMisc] = newFlagCounts[.keepRAWMisc] ?? 0
+        newFilterCounts[.discard] = newFlagCounts[.discard] ?? 0
+
+        var newPendingByFolder: [String: Int] = [:]
+        for key in decisions.keys {
+            if let sepRange = key.range(of: "::") {
+                let folderKey = String(key[..<sepRange.lowerBound])
+                newPendingByFolder[folderKey, default: 0] += 1
+            }
+        }
+
+        pairByID = newPairByID
+        pairIndexByID = newPairIndexByID
+        cachedFilteredPairs = newFilteredPairs
+        filteredIndexByID = newFilteredIndexByID
+        cachedGalleryDisplayItems = newGalleryItems
+        galleryIndexByID = newGalleryIndexByID
+        cachedFlagCounts = newFlagCounts
+        cachedFilterCounts = newFilterCounts
+        cachedPendingActionCount = newPendingActionCount
+        cachedPendingByFolder = newPendingByFolder
     }
 
     // MARK: - Computed Properties
@@ -287,25 +534,22 @@ public final class CullingViewModel: ObservableObject {
     }
 
     public var filteredPairs: [PhotoPair] {
-        if activeFilter == .all { return pairs }
-        return pairs.filter { pair in
-            activeFilter.matches(flag: flag(for: pair))
-        }
+        cachedFilteredPairs
     }
 
     public var currentPair: PhotoPair? {
         guard let selectedPairID else { return nil }
-        return pairs.first(where: { $0.id == selectedPairID })
+        return pairByID[selectedPairID]
     }
 
     public var currentFilteredIndex: Int? {
         guard let selectedPairID else { return nil }
-        return filteredPairs.firstIndex(where: { $0.id == selectedPairID })
+        return filteredIndexByID[selectedPairID]
     }
 
     public var currentAllIndex: Int? {
         guard let selectedPairID else { return nil }
-        return pairs.firstIndex(where: { $0.id == selectedPairID })
+        return pairIndexByID[selectedPairID]
     }
 
     public var currentFlag: CullFlag? {
@@ -316,15 +560,11 @@ public final class CullingViewModel: ObservableObject {
 
     /// Pending staged actions within the currently active folder/filter scope.
     public var pendingActionCount: Int {
-        let activeIDs = Set(pairs.map(\.id))
-        return decisions.keys.reduce(into: 0) { if activeIDs.contains($1) { $0 += 1 } }
+        cachedPendingActionCount
     }
 
     public func pendingActionCount(inRelativeFolder relativePath: String) -> Int {
-        let prefix = "\(relativePath.lowercased())::"
-        return decisions.keys.reduce(into: 0) { count, key in
-            if key.hasPrefix(prefix) { count += 1 }
-        }
+        cachedPendingByFolder[relativePath.lowercased()] ?? 0
     }
 
     public var canUndo: Bool { !undoStack.isEmpty }
@@ -345,35 +585,11 @@ public final class CullingViewModel: ObservableObject {
     }
 
     public func count(for flag: CullFlag) -> Int {
-        let activeIDs = Set(pairs.map(\.id))
-        return decisions.reduce(into: 0) { count, entry in
-            if activeIDs.contains(entry.key) && entry.value == flag { count += 1 }
-        }
+        cachedFlagCounts[flag] ?? 0
     }
 
     public func count(for filter: FilmstripFilter) -> Int {
-        switch filter {
-        case .all:
-            return pairs.count
-        case .unreviewed:
-            return pairs.reduce(into: 0) { count, pair in
-                if flag(for: pair) == nil { count += 1 }
-            }
-        case .keepRAW:
-            return count(for: CullFlag.keepRAW)
-        case .keepJPEG:
-            return count(for: CullFlag.keepJPEG)
-        case .keepJPEGMisc:
-            return count(for: CullFlag.keepJPEGMisc)
-        case .keepRAWMisc:
-            return count(for: CullFlag.keepRAWMisc)
-        case .keepBoth:
-            return pairs.reduce(into: 0) { count, pair in
-                if flag(for: pair) == .keepBoth { count += 1 }
-            }
-        case .discard:
-            return count(for: CullFlag.discard)
-        }
+        cachedFilterCounts[filter] ?? 0
     }
 
     // MARK: - Phase 1 Controls (Lens Corrections, Canvas Background, Metadata, Build Previews, Settings)
@@ -666,51 +882,16 @@ public final class CullingViewModel: ObservableObject {
 
     /// Items shown in Gallery View, honoring both `activeFilter` and collapsed burst stacks.
     public var galleryDisplayItems: [GalleryDisplayItem] {
-        var result: [GalleryDisplayItem] = []
-        var emittedCollapsedBursts: Set<String> = []
-
-        for pair in filteredPairs {
-            if let burst = burstGroupByPairID[pair.id] {
-                if collapsedBurstIDs.contains(burst.id) {
-                    guard !emittedCollapsedBursts.contains(burst.id) else { continue }
-                    emittedCollapsedBursts.insert(burst.id)
-                    result.append(
-                        GalleryDisplayItem(
-                            pair: pair,
-                            burstGroup: burst,
-                            isCollapsedBurstStack: true,
-                            burstPositionIndex: burst.position(of: pair.id)
-                        )
-                    )
-                } else {
-                    result.append(
-                        GalleryDisplayItem(
-                            pair: pair,
-                            burstGroup: burst,
-                            isCollapsedBurstStack: false,
-                            burstPositionIndex: burst.position(of: pair.id)
-                        )
-                    )
-                }
-            } else {
-                result.append(
-                    GalleryDisplayItem(
-                        pair: pair,
-                        burstGroup: nil,
-                        isCollapsedBurstStack: false,
-                        burstPositionIndex: nil
-                    )
-                )
-            }
-        }
-        return result
+        cachedGalleryDisplayItems
     }
 
     private func startBurstScanForCurrentFolder() {
         burstScanTask?.cancel()
         burstGroups = []
-        burstGroupByPairID = [:]
-        collapsedBurstIDs = []
+        withBatchCacheUpdate {
+            burstGroupByPairID = [:]
+            collapsedBurstIDs = []
+        }
 
         let pairsSnapshot = pairs
         guard pairsSnapshot.count >= 2 else { return }
@@ -727,10 +908,11 @@ public final class CullingViewModel: ObservableObject {
 
                 func enqueue() {
                     guard nextIdx < pairsSnapshot.count, !Task.isCancelled else { return }
-                    let p = pairsSnapshot[nextIdx]
+                    let pair = pairsSnapshot[nextIdx]
                     nextIdx += 1
                     group.addTask {
-                        (p.id, parser.parsePair(p))
+                        // V3.4-INTEGRATE: use metadataParser.parseBurstProbe(for: pair)
+                        (pair.id, parser.parsePair(pair))
                     }
                 }
 
@@ -757,13 +939,13 @@ public final class CullingViewModel: ObservableObject {
             )
 
             await MainActor.run { [weak self] in
-                guard let self, self.pairs.map(\.id) == pairsSnapshot.map(\.id) else { return }
-                for (id, meta) in scannedMeta where self.metadataCache[id] == nil {
-                    self.metadataCache[id] = meta
+                guard let self,
+                      self.pairs.count == pairsSnapshot.count,
+                      zip(self.pairs, pairsSnapshot).allSatisfy({ $0.id == $1.id }) else {
+                    return
                 }
-                if let currentID = self.selectedPairID, self.currentMetadata == nil {
-                    self.currentMetadata = self.metadataCache[currentID]
-                    self.isLoadingMetadata = false
+                for (id, meta) in scannedMeta {
+                    self.burstMetadataCache[id] = meta
                 }
                 self.applyDetectedBursts(detected)
             }
@@ -771,9 +953,13 @@ public final class CullingViewModel: ObservableObject {
     }
 
     private func recomputeBurstsFromMetadataCache() {
+        var combined = burstMetadataCache
+        for (id, meta) in metadataCache where combined[id] == nil {
+            combined[id] = meta
+        }
         let detected = burstDetector.detectBursts(
             pairs: pairs,
-            metadataByPairID: metadataCache,
+            metadataByPairID: combined,
             fallbackThresholdSeconds: burstThresholdSeconds
         )
         applyDetectedBursts(detected)
@@ -787,8 +973,10 @@ public final class CullingViewModel: ObservableObject {
                 lookup[pid] = group
             }
         }
-        burstGroupByPairID = lookup
-        collapsedBurstIDs = collapsedBurstIDs.intersection(Set(groups.map(\.id)))
+        withBatchCacheUpdate {
+            burstGroupByPairID = lookup
+            collapsedBurstIDs = collapsedBurstIDs.intersection(Set(groups.map(\.id)))
+        }
     }
 
     public func setImportDayCutoffHour(_ hour: Int) {
@@ -842,6 +1030,7 @@ public final class CullingViewModel: ObservableObject {
         cancelBuildingPreviews()
         imagePipeline.diskCache.clearCache()
         imagePipeline.clearMemoryCaches()
+        cacheGeneration += 1
         showHUD("Preview cache cleared")
         loadImagesForCurrentPair()
     }
@@ -850,9 +1039,16 @@ public final class CullingViewModel: ObservableObject {
 
     public func setEditingRoot(_ url: URL) {
         let canonical = PathMirrorService.canonicalDirectoryURL(url)
+        let rootChanged = (editingRoot != nil && editingRoot != canonical)
         editingRoot = canonical
         bookmarkStore.saveEditingRoot(canonical)
         selectedFolderPaths = []
+        if rootChanged {
+            imagePipeline.clearMemoryCaches()
+            metadataCache.removeAll()
+            burstMetadataCache.removeAll()
+            cacheGeneration += 1
+        }
         loadEditingWorkspace(preservingSelection: false)
     }
 
@@ -880,12 +1076,28 @@ public final class CullingViewModel: ObservableObject {
 
     public func presentRenameSheet(for summary: ShootFolderSummary) {
         resignTextInputFocus()
+        sheetPrepTask?.cancel()
         guard let editingRoot else { return }
-        renameTargetUsesAutoNaming = folderManagementService.folderUsesAutoNaming(
-            shootFolder: summary.url,
-            editingRoot: editingRoot
-        )
-        renameTargetSummary = summary
+        let serviceRef = folderManagementService
+        let shootURL = summary.url
+        let targetRoot = editingRoot
+
+        sheetPrepTask = Task { [weak self] in
+            let usesAutoNaming: Bool = await withCheckedContinuation { continuation in
+                BatchExecutionEngine.fileOperationsQueue.async {
+                    let result = autoreleasepool {
+                        serviceRef.folderUsesAutoNaming(
+                            shootFolder: shootURL,
+                            editingRoot: targetRoot
+                        )
+                    }
+                    continuation.resume(returning: result)
+                }
+            }
+            guard !Task.isCancelled, let self, self.editingRoot == targetRoot else { return }
+            self.renameTargetUsesAutoNaming = usesAutoNaming
+            self.renameTargetSummary = summary
+        }
     }
 
     public func performRenameShootFolder(
@@ -921,6 +1133,7 @@ public final class CullingViewModel: ObservableObject {
             if let newJPEGs = try? PathMirrorService.mirroredJPEGsDirectory(editingRoot: editingRoot, shootFolder: result.newShootFolderURL) {
                 imagePipeline.invalidateCaches(underDirectory: newJPEGs)
             }
+            cacheGeneration += 1
 
             // Remap active sidebar selection so the renamed folder stays selected cleanly
             if selectedFolderPaths.contains(result.oldRelativePath) {
@@ -932,7 +1145,7 @@ public final class CullingViewModel: ObservableObject {
                 bookmarkStore.saveLastShootFolder(result.newShootFolderURL)
             }
 
-            loadEditingWorkspace(preservingSelection: false)
+            await loadEditingWorkspaceOffMain(preservingSelection: false)
             if result.renamedFinalFolder, let finalRoot {
                 libraryViewModel.refresh(finalRoot: finalRoot)
             }
@@ -946,16 +1159,34 @@ public final class CullingViewModel: ObservableObject {
 
     public func presentMergeSelectedFoldersSheet() {
         resignTextInputFocus()
+        sheetPrepTask?.cancel()
         guard let editingRoot else { return }
         let selected = candidateShootSummaries.filter { selectedFolderPaths.contains($0.relativePath) }
         guard selected.count >= 2 else { return }
-        mergeTargetSummaries = selected
-        mergeSuggestedDateRange = folderManagementService.computeCombinedDateRange(
-            for: selected.map(\.url),
-            editingRoot: editingRoot,
-            dayCutoffHour: importDayCutoffHour
-        )
-        showMergeFoldersSheet = true
+
+        let serviceRef = folderManagementService
+        let folderURLs = selected.map(\.url)
+        let targetRoot = editingRoot
+        let cutoff = importDayCutoffHour
+
+        sheetPrepTask = Task { [weak self] in
+            let range: (start: String, end: String)? = await withCheckedContinuation { continuation in
+                BatchExecutionEngine.fileOperationsQueue.async {
+                    let result = autoreleasepool {
+                        serviceRef.computeCombinedDateRange(
+                            for: folderURLs,
+                            editingRoot: targetRoot,
+                            dayCutoffHour: cutoff
+                        )
+                    }
+                    continuation.resume(returning: result)
+                }
+            }
+            guard !Task.isCancelled, let self, self.editingRoot == targetRoot else { return }
+            self.mergeTargetSummaries = selected
+            self.mergeSuggestedDateRange = range
+            self.showMergeFoldersSheet = true
+        }
     }
 
     public func performMergeShootFolders(
@@ -991,12 +1222,13 @@ public final class CullingViewModel: ObservableObject {
                 imagePipeline.invalidateCaches(underDirectory: summary.url)
             }
             imagePipeline.invalidateCaches(underDirectory: result.mergedShootFolderURL)
+            cacheGeneration += 1
 
             selectedFolderPaths = [result.mergedRelativePath]
             currentShootFolder = result.mergedShootFolderURL
             bookmarkStore.saveLastShootFolder(result.mergedShootFolderURL)
 
-            loadEditingWorkspace(preservingSelection: false)
+            await loadEditingWorkspaceOffMain(preservingSelection: false)
             if result.movedFinalCount > 0, let finalRoot {
                 libraryViewModel.refresh(finalRoot: finalRoot)
             }
@@ -1042,9 +1274,185 @@ public final class CullingViewModel: ObservableObject {
         recomputeScopedPairs(preserveCurrentSelection: true)
     }
 
+    private struct WorkspaceScanPayload: Sendable {
+        let summaries: [ShootFolderSummary]
+        let pairs: [PhotoPair]
+        let decisions: [String: CullFlag]
+        let confirmedKeepBoth: Set<String>
+        let validPairIDs: Set<String>
+        let evictedCacheCount: Int
+    }
+
+    private nonisolated static func scanWorkspacePayload(
+        editingRoot: URL,
+        scanner: FolderScanner,
+        statePersistence: CullStatePersistence,
+        imagePipeline: ImageCachePipeline,
+        pruneStaleStateFiles: Bool
+    ) -> WorkspaceScanPayload {
+        autoreleasepool {
+            let scanResult = scanner.scanAllShoots(inside: editingRoot)
+
+            var mergedDecisions: [String: CullFlag] = [:]
+            var mergedConfirmed: Set<String> = []
+            var pairsByFolderPath: [String: (url: URL, pairs: [PhotoPair])] = [:]
+            var canonicalURLByRawPath: [String: URL] = [:]
+
+            func canonicalFolderURL(for url: URL) -> URL {
+                let rawPath = url.path
+                if let cached = canonicalURLByRawPath[rawPath] {
+                    return cached
+                }
+                let resolved = PathMirrorService.canonicalDirectoryURL(url)
+                canonicalURLByRawPath[rawPath] = resolved
+                return resolved
+            }
+
+            for pair in scanResult.pairs {
+                let folderURL = canonicalFolderURL(for: pair.shootFolderURL ?? editingRoot)
+                var entry = pairsByFolderPath[folderURL.path] ?? (folderURL, [])
+                entry.pairs.append(pair)
+                pairsByFolderPath[folderURL.path] = entry
+            }
+
+            if pruneStaleStateFiles {
+                // Also check empty shoot folders that may still contain a stale `.cull_state.json`
+                for summary in scanResult.summaries {
+                    let canonicalSummaryURL = canonicalFolderURL(for: summary.url)
+                    if pairsByFolderPath[canonicalSummaryURL.path] == nil {
+                        pairsByFolderPath[canonicalSummaryURL.path] = (canonicalSummaryURL, [])
+                    }
+                }
+            }
+
+            for (_, entry) in pairsByFolderPath {
+                let state = pruneStaleStateFiles
+                    ? statePersistence.loadAndPruneState(from: entry.url, validPairs: entry.pairs)
+                    : statePersistence.loadState(from: entry.url, validPairs: entry.pairs)
+                for (pid, flag) in state.decisions {
+                    mergedDecisions[pid] = flag
+                }
+                mergedConfirmed.formUnion(state.confirmedKeepBoth)
+            }
+
+            // Selectively evict ONLY files whose size/modDate changed or disappeared, keeping unchanged entries warm
+            let evicted = imagePipeline.invalidateStaleMemoryEntries()
+
+            return WorkspaceScanPayload(
+                summaries: scanResult.summaries,
+                pairs: scanResult.pairs,
+                decisions: mergedDecisions,
+                confirmedKeepBoth: mergedConfirmed,
+                validPairIDs: Set(scanResult.pairs.map(\.id)),
+                evictedCacheCount: evicted
+            )
+        }
+    }
+
+    /// Loads the configured `EDITING/` workspace off `@MainActor` via `BatchExecutionEngine.fileOperationsQueue`
+    /// so app startup appears instantaneously without stalling the main thread.
+    public func loadEditingWorkspaceAsync(preservingSelection: Bool = true) {
+        workspaceLoadTask?.cancel()
+        candidateFoldersTask?.cancel()
+        workspaceLoadToken += 1
+        let token = workspaceLoadToken
+
+        guard let editingRoot else {
+            isLoadingWorkspace = false
+            closeCurrentShootFolder()
+            return
+        }
+
+        cancelBuildingPreviews()
+        isLoadingWorkspace = true
+        let previousID = preservingSelection ? selectedPairID : nil
+        let previousIndex = preservingSelection ? (currentAllIndex ?? 0) : 0
+        let scannerRef = scanner
+        let persistenceRef = statePersistence
+        let pipelineRef = imagePipeline
+
+        workspaceLoadTask = Task { [weak self] in
+            let payload: WorkspaceScanPayload = await withCheckedContinuation { continuation in
+                BatchExecutionEngine.fileOperationsQueue.async {
+                    let result = Self.scanWorkspacePayload(
+                        editingRoot: editingRoot,
+                        scanner: scannerRef,
+                        statePersistence: persistenceRef,
+                        imagePipeline: pipelineRef,
+                        pruneStaleStateFiles: false
+                    )
+                    continuation.resume(returning: result)
+                }
+            }
+
+            guard !Task.isCancelled, let self, self.workspaceLoadToken == token else { return }
+            self.isLoadingWorkspace = false
+            self.applyWorkspaceScanPayload(
+                payload,
+                preservingSelection: preservingSelection,
+                preferredPairID: previousID,
+                preferredIndex: previousIndex
+            )
+        }
+    }
+
+    private func loadEditingWorkspaceOffMain(preservingSelection: Bool = true) async {
+        workspaceLoadTask?.cancel()
+        candidateFoldersTask?.cancel()
+        workspaceLoadToken += 1
+        let token = workspaceLoadToken
+
+        guard let editingRoot else {
+            isLoadingWorkspace = false
+            closeCurrentShootFolder()
+            return
+        }
+
+        cancelBuildingPreviews()
+        isLoadingWorkspace = true
+        let previousID = preservingSelection ? selectedPairID : nil
+        let previousIndex = preservingSelection ? (currentAllIndex ?? 0) : 0
+        let scannerRef = scanner
+        let persistenceRef = statePersistence
+        let pipelineRef = imagePipeline
+
+        let payload: WorkspaceScanPayload = await withCheckedContinuation { continuation in
+            BatchExecutionEngine.fileOperationsQueue.async {
+                let result = Self.scanWorkspacePayload(
+                    editingRoot: editingRoot,
+                    scanner: scannerRef,
+                    statePersistence: persistenceRef,
+                    imagePipeline: pipelineRef,
+                    pruneStaleStateFiles: false
+                )
+                continuation.resume(returning: result)
+            }
+        }
+
+        guard !Task.isCancelled, workspaceLoadToken == token else {
+            if workspaceLoadToken == token {
+                isLoadingWorkspace = false
+            }
+            return
+        }
+
+        isLoadingWorkspace = false
+        applyWorkspaceScanPayload(
+            payload,
+            preservingSelection: preservingSelection,
+            preferredPairID: previousID,
+            preferredIndex: previousIndex
+        )
+    }
+
     /// Automatically scans the entire configured `EDITING/` root (recursively excluding `EDITING/jpegs/`),
     /// loads per-folder `.cull_state.json` staged/confirmed flags, and populates the unified workspace.
     public func loadEditingWorkspace(preservingSelection: Bool = true) {
+        workspaceLoadTask?.cancel()
+        candidateFoldersTask?.cancel()
+        workspaceLoadToken += 1
+        isLoadingWorkspace = false
+
         guard let editingRoot else {
             closeCurrentShootFolder()
             return
@@ -1054,48 +1462,75 @@ public final class CullingViewModel: ObservableObject {
         let previousID = preservingSelection ? selectedPairID : nil
         let previousIndex = preservingSelection ? (currentAllIndex ?? 0) : 0
 
-        let scanResult = scanner.scanAllShoots(inside: editingRoot)
-        candidateShootSummaries = scanResult.summaries
-        candidateShootFolders = scanResult.summaries.map(\.url)
-        allWorkspacePairs = scanResult.pairs
+        let payload = Self.scanWorkspacePayload(
+            editingRoot: editingRoot,
+            scanner: scanner,
+            statePersistence: statePersistence,
+            imagePipeline: imagePipeline,
+            pruneStaleStateFiles: false
+        )
 
-        // Load each shoot folder's own `.cull_state.json` cleanly (single source of truth)
-        var mergedDecisions: [String: CullFlag] = [:]
-        var mergedConfirmed: Set<String> = []
-        var pairsByFolderPath: [String: (url: URL, pairs: [PhotoPair])] = [:]
-        for pair in scanResult.pairs {
-            let folderURL = PathMirrorService.canonicalDirectoryURL(pair.shootFolderURL ?? editingRoot)
-            var entry = pairsByFolderPath[folderURL.path] ?? (folderURL, [])
-            entry.pairs.append(pair)
-            pairsByFolderPath[folderURL.path] = entry
-        }
-        for (_, entry) in pairsByFolderPath {
-            let state = statePersistence.loadState(from: entry.url, validPairs: entry.pairs)
-            for (pid, flag) in state.decisions {
-                mergedDecisions[pid] = flag
-            }
-            mergedConfirmed.formUnion(state.confirmedKeepBoth)
-        }
-
-        // Prune selectedFolderPaths to existing folders
-        let existingPaths = Set(scanResult.summaries.map(\.relativePath))
-        selectedFolderPaths = selectedFolderPaths.intersection(existingPaths)
-
-        imagePipeline.clearMemoryCaches()
-        metadataCache.removeAll()
-        decisions = mergedDecisions
-        confirmedKeepBothIDs = mergedConfirmed
-        if !preservingSelection {
-            activeFilter = .all
-            undoStack.removeAll()
-            redoStack.removeAll()
-        }
-
-        recomputeScopedPairs(
-            preserveCurrentSelection: preservingSelection,
+        applyWorkspaceScanPayload(
+            payload,
+            preservingSelection: preservingSelection,
             preferredPairID: previousID,
             preferredIndex: previousIndex
         )
+    }
+
+    private func applyWorkspaceScanPayload(
+        _ payload: WorkspaceScanPayload,
+        preservingSelection: Bool,
+        preferredPairID: String?,
+        preferredIndex: Int
+    ) {
+        candidateShootSummaries = payload.summaries
+        candidateShootFolders = payload.summaries.map(\.url)
+
+        // Preserve still-valid folder filters; drop folders deleted externally
+        let existingPaths = Set(payload.summaries.map(\.relativePath))
+        selectedFolderPaths = selectedFolderPaths.intersection(existingPaths)
+
+        // Prune metadata caches only for deleted/changed entries so unchanged shots stay instant
+        metadataCache = metadataCache.filter { payload.validPairIDs.contains($0.key) }
+        burstMetadataCache = burstMetadataCache.filter { payload.validPairIDs.contains($0.key) }
+        if payload.evictedCacheCount > 0 {
+            cacheGeneration += 1
+            if let prev = preferredPairID {
+                metadataCache.removeValue(forKey: prev)
+            }
+        }
+
+        let scoped = computeScopedPairs(from: payload.pairs)
+
+        withBatchCacheUpdate(workspaceChanged: true) {
+            allWorkspacePairs = payload.pairs
+            decisions = payload.decisions
+            confirmedKeepBothIDs = payload.confirmedKeepBoth
+            if !preservingSelection {
+                activeFilter = .all
+                undoStack.removeAll()
+                redoStack.removeAll()
+            }
+            pairs = scoped
+        }
+
+        finishScopedSelection(
+            scoped: scoped,
+            preferredPairID: preferredPairID,
+            preferredIndex: preferredIndex
+        )
+    }
+
+    private func computeScopedPairs(from source: [PhotoPair]) -> [PhotoPair] {
+        var scoped = source
+        if !selectedFolderPaths.isEmpty {
+            scoped = scoped.filter { selectedFolderPaths.contains($0.relativeFolderPath) }
+        }
+        if editingMediaFilter == .jpegsOnly {
+            scoped = scoped.filter(\.hasJPEG)
+        }
+        return scoped
     }
 
     private func recomputeScopedPairs(
@@ -1106,16 +1541,21 @@ public final class CullingViewModel: ObservableObject {
         let prevID = preferredPairID ?? (preserveCurrentSelection ? selectedPairID : nil)
         let prevIdx = preferredIndex ?? (preserveCurrentSelection ? (currentAllIndex ?? 0) : 0)
 
-        var scoped = allWorkspacePairs
-        if !selectedFolderPaths.isEmpty {
-            scoped = scoped.filter { selectedFolderPaths.contains($0.relativeFolderPath) }
-        }
-        if editingMediaFilter == .jpegsOnly {
-            scoped = scoped.filter(\.hasJPEG)
-        }
-
+        let scoped = computeScopedPairs(from: allWorkspacePairs)
         pairs = scoped
 
+        finishScopedSelection(
+            scoped: scoped,
+            preferredPairID: prevID,
+            preferredIndex: prevIdx
+        )
+    }
+
+    private func finishScopedSelection(
+        scoped: [PhotoPair],
+        preferredPairID prevID: String?,
+        preferredIndex prevIdx: Int
+    ) {
         if selectedFolderPaths.count == 1,
            let only = selectedFolderPaths.first,
            let summary = candidateShootSummaries.first(where: { $0.relativePath == only }) {
@@ -1124,8 +1564,8 @@ public final class CullingViewModel: ObservableObject {
             currentShootFolder = editingRoot
         }
 
-        let visible = filteredPairs
-        if let prevID, visible.contains(where: { $0.id == prevID }) {
+        let visible = cachedFilteredPairs
+        if let prevID, filteredIndexByID[prevID] != nil {
             selectedPairID = prevID
         } else if !visible.isEmpty {
             selectedPairID = visible[min(max(prevIdx, 0), visible.count - 1)].id
@@ -1143,14 +1583,27 @@ public final class CullingViewModel: ObservableObject {
     }
 
     public func refreshCandidateShootFolders() {
+        candidateFoldersTask?.cancel()
         guard let editingRoot else {
             candidateShootFolders = []
             candidateShootSummaries = []
             return
         }
-        let summaries = scanner.listCandidateShootFolderSummaries(inside: editingRoot)
-        candidateShootSummaries = summaries
-        candidateShootFolders = summaries.map(\.url)
+        let scannerRef = scanner
+        let targetRoot = editingRoot
+        candidateFoldersTask = Task { [weak self] in
+            let summaries: [ShootFolderSummary] = await withCheckedContinuation { continuation in
+                BatchExecutionEngine.fileOperationsQueue.async {
+                    let result = autoreleasepool {
+                        scannerRef.listCandidateShootFolderSummaries(inside: targetRoot)
+                    }
+                    continuation.resume(returning: result)
+                }
+            }
+            guard !Task.isCancelled, let self, self.editingRoot == targetRoot else { return }
+            self.candidateShootSummaries = summaries
+            self.candidateShootFolders = summaries.map(\.url)
+        }
     }
 
     public func promptAndOpenShootFolder() {
@@ -1201,21 +1654,32 @@ public final class CullingViewModel: ObservableObject {
 
         // Standalone fallback when editingRoot is not configured
         do {
+            workspaceLoadTask?.cancel()
+            candidateFoldersTask?.cancel()
+            workspaceLoadToken += 1
+            isLoadingWorkspace = false
             cancelBuildingPreviews()
             let scanned = try scanner.scan(shootFolder: canonical, editingRoot: nil)
             let restoredState = statePersistence.loadState(from: canonical, validPairs: scanned)
 
-            imagePipeline.clearMemoryCaches()
-            metadataCache.removeAll()
+            let evicted = imagePipeline.invalidateStaleMemoryEntries()
+            if evicted > 0 {
+                cacheGeneration += 1
+            }
+            let validIDs = Set(scanned.map(\.id))
+            metadataCache = metadataCache.filter { validIDs.contains($0.key) }
+            burstMetadataCache = burstMetadataCache.filter { validIDs.contains($0.key) }
             isLibraryMode = false
             currentShootFolder = canonical
-            allWorkspacePairs = scanned
-            pairs = scanned
-            decisions = restoredState.decisions
-            confirmedKeepBothIDs = restoredState.confirmedKeepBoth
-            activeFilter = .all
-            undoStack.removeAll()
-            redoStack.removeAll()
+            withBatchCacheUpdate(workspaceChanged: true) {
+                allWorkspacePairs = scanned
+                pairs = scanned
+                decisions = restoredState.decisions
+                confirmedKeepBothIDs = restoredState.confirmedKeepBoth
+                activeFilter = .all
+                undoStack.removeAll()
+                redoStack.removeAll()
+            }
             selectedPairID = scanned.first?.id
             resetZoomToFit()
             loadImagesForCurrentPair()
@@ -1244,6 +1708,10 @@ public final class CullingViewModel: ObservableObject {
 
     public func refreshWorkspaceAndLibraryAsync() async {
         guard !isRefreshingWorkspace else { return }
+        workspaceLoadTask?.cancel()
+        candidateFoldersTask?.cancel()
+        workspaceLoadToken += 1
+        isLoadingWorkspace = false
         isRefreshingWorkspace = true
 
         // Always refresh Final Library if configured (already runs off-main-thread)
@@ -1265,57 +1733,15 @@ public final class CullingViewModel: ObservableObject {
         let persistenceRef = statePersistence
         let pipelineRef = imagePipeline
 
-        struct BackgroundScanPayload: Sendable {
-            let summaries: [ShootFolderSummary]
-            let pairs: [PhotoPair]
-            let decisions: [String: CullFlag]
-            let confirmedKeepBoth: Set<String>
-            let validPairIDs: Set<String>
-            let evictedCacheCount: Int
-        }
-
-        let payload: BackgroundScanPayload = await withCheckedContinuation { continuation in
+        let payload: WorkspaceScanPayload = await withCheckedContinuation { continuation in
             BatchExecutionEngine.fileOperationsQueue.async {
-                let result = autoreleasepool { () -> BackgroundScanPayload in
-                    let scanResult = scannerRef.scanAllShoots(inside: editingRoot)
-
-                    var mergedDecisions: [String: CullFlag] = [:]
-                    var mergedConfirmed: Set<String> = []
-                    var pairsByFolderPath: [String: (url: URL, pairs: [PhotoPair])] = [:]
-                    for pair in scanResult.pairs {
-                        let folderURL = PathMirrorService.canonicalDirectoryURL(pair.shootFolderURL ?? editingRoot)
-                        var entry = pairsByFolderPath[folderURL.path] ?? (folderURL, [])
-                        entry.pairs.append(pair)
-                        pairsByFolderPath[folderURL.path] = entry
-                    }
-                    // Also check empty shoot folders that may still contain a stale `.cull_state.json`
-                    for summary in scanResult.summaries {
-                        let canonicalSummaryURL = PathMirrorService.canonicalDirectoryURL(summary.url)
-                        if pairsByFolderPath[canonicalSummaryURL.path] == nil {
-                            pairsByFolderPath[canonicalSummaryURL.path] = (canonicalSummaryURL, [])
-                        }
-                    }
-
-                    for (_, entry) in pairsByFolderPath {
-                        let state = persistenceRef.loadAndPruneState(from: entry.url, validPairs: entry.pairs)
-                        for (pid, flag) in state.decisions {
-                            mergedDecisions[pid] = flag
-                        }
-                        mergedConfirmed.formUnion(state.confirmedKeepBoth)
-                    }
-
-                    // Selectively evict ONLY files whose size/modDate changed or disappeared, keeping unchanged entries warm
-                    let evicted = pipelineRef.invalidateStaleMemoryEntries()
-
-                    return BackgroundScanPayload(
-                        summaries: scanResult.summaries,
-                        pairs: scanResult.pairs,
-                        decisions: mergedDecisions,
-                        confirmedKeepBoth: mergedConfirmed,
-                        validPairIDs: Set(scanResult.pairs.map(\.id)),
-                        evictedCacheCount: evicted
-                    )
-                }
+                let result = Self.scanWorkspacePayload(
+                    editingRoot: editingRoot,
+                    scanner: scannerRef,
+                    statePersistence: persistenceRef,
+                    imagePipeline: pipelineRef,
+                    pruneStaleStateFiles: true
+                )
                 continuation.resume(returning: result)
             }
         }
@@ -1325,27 +1751,9 @@ public final class CullingViewModel: ObservableObject {
             return
         }
 
-        candidateShootSummaries = payload.summaries
-        candidateShootFolders = payload.summaries.map(\.url)
-        allWorkspacePairs = payload.pairs
-        decisions = payload.decisions
-        confirmedKeepBothIDs = payload.confirmedKeepBoth
-
-        // Prune metadata cache only for deleted/changed entries so unchanged shots stay instant
-        metadataCache = metadataCache.filter { payload.validPairIDs.contains($0.key) }
-        if payload.evictedCacheCount > 0 {
-            // Re-parse active pair metadata if anything on disk changed
-            if let prev = previousID {
-                metadataCache.removeValue(forKey: prev)
-            }
-        }
-
-        // Preserve still-valid folder filters; drop folders deleted externally
-        let existingPaths = Set(payload.summaries.map(\.relativePath))
-        selectedFolderPaths = selectedFolderPaths.intersection(existingPaths)
-
-        recomputeScopedPairs(
-            preserveCurrentSelection: true,
+        applyWorkspaceScanPayload(
+            payload,
+            preservingSelection: true,
             preferredPairID: previousID,
             preferredIndex: previousIndex
         )
@@ -1355,26 +1763,34 @@ public final class CullingViewModel: ObservableObject {
     }
 
     private func closeCurrentShootFolder() {
+        workspaceLoadTask?.cancel()
+        candidateFoldersTask?.cancel()
+        sheetPrepTask?.cancel()
+        workspaceLoadToken += 1
+        isLoadingWorkspace = false
         cancelBuildingPreviews()
         burstScanTask?.cancel()
         cancelAllImageLoadTasks()
         metadataLoadTask?.cancel()
         imagePipeline.clearMemoryCaches()
         metadataCache.removeAll()
+        burstMetadataCache.removeAll()
         burstGroups = []
-        burstGroupByPairID = [:]
-        collapsedBurstIDs = []
         currentShootFolder = nil
         candidateShootFolders = []
         candidateShootSummaries = []
         selectedFolderPaths = []
-        allWorkspacePairs = []
-        pairs = []
-        decisions = [:]
-        confirmedKeepBothIDs = []
+        withBatchCacheUpdate(workspaceChanged: true) {
+            burstGroupByPairID = [:]
+            collapsedBurstIDs = []
+            allWorkspacePairs = []
+            pairs = []
+            decisions = [:]
+            confirmedKeepBothIDs = []
+            activeFilter = .all
+        }
         undoStack.removeAll()
         redoStack.removeAll()
-        activeFilter = .all
         selectedPairID = nil
         currentRAWDecoded = nil
         currentJPEGDecoded = nil
@@ -1392,8 +1808,8 @@ public final class CullingViewModel: ObservableObject {
     public func setFilter(_ filter: FilmstripFilter) {
         resignTextInputFocus()
         activeFilter = filter
-        let visible = filteredPairs
-        if let selectedPairID, visible.contains(where: { $0.id == selectedPairID }) {
+        let visible = cachedFilteredPairs
+        if let selectedPairID, filteredIndexByID[selectedPairID] != nil {
             updatePrefetchForActiveList()
             return
         }
@@ -1439,9 +1855,16 @@ public final class CullingViewModel: ObservableObject {
     /// Active navigable list strictly honoring the current filter (and collapsed burst stacks in Gallery View).
     private var activeNavigablePairs: [PhotoPair] {
         if isGalleryMode && !collapsedBurstIDs.isEmpty {
-            return galleryDisplayItems.map(\.pair)
+            return cachedGalleryDisplayItems.map(\.pair)
         }
-        return filteredPairs
+        return cachedFilteredPairs
+    }
+
+    private func activeNavigableIndex(of pairID: String) -> Int? {
+        if isGalleryMode && !collapsedBurstIDs.isEmpty {
+            return galleryIndexByID[pairID]
+        }
+        return filteredIndexByID[pairID]
     }
 
     public func stageFlag(_ flag: CullFlag) {
@@ -1452,9 +1875,8 @@ public final class CullingViewModel: ObservableObject {
             return
         }
 
-        // 1. Snapshot active filtered list, current index, and pre-mutation photo BEFORE modifying state
-        let oldFiltered = activeNavigablePairs
-        let oldIndex = oldFiltered.firstIndex(where: { $0.id == pair.id })
+        // 1. Snapshot active filtered index and pre-mutation photo BEFORE modifying state
+        let oldIndex = activeNavigableIndex(of: pair.id)
         let preMutationPairID = pair.id
 
         let previousFlag = decisions[pair.id]
@@ -1473,8 +1895,10 @@ public final class CullingViewModel: ObservableObject {
 
         // 2. Apply flag mutation and persist atomically
         if previousFlag != flag || previousConfirmed {
-            decisions[pair.id] = flag
-            confirmedKeepBothIDs.remove(pair.id)
+            withBatchCacheUpdate {
+                decisions[pair.id] = flag
+                confirmedKeepBothIDs.remove(pair.id)
+            }
             undoStack.append(
                 FlagUndoRecord(
                     pairID: pair.id,
@@ -1507,12 +1931,13 @@ public final class CullingViewModel: ObservableObject {
             return
         }
 
-        let oldFiltered = activeNavigablePairs
-        let oldIndex = oldFiltered.firstIndex(where: { $0.id == pair.id })
+        let oldIndex = activeNavigableIndex(of: pair.id)
         let preMutationPairID = pair.id
 
-        decisions.removeValue(forKey: pair.id)
-        confirmedKeepBothIDs.remove(pair.id)
+        withBatchCacheUpdate {
+            decisions.removeValue(forKey: pair.id)
+            confirmedKeepBothIDs.remove(pair.id)
+        }
         undoStack.append(
             FlagUndoRecord(
                 pairID: pair.id,
@@ -1539,53 +1964,56 @@ public final class CullingViewModel: ObservableObject {
         guard let record = undoStack.popLast() else { return }
         let previousPairID = selectedPairID
 
-        if let previous = record.previousFlag {
-            decisions[record.pairID] = previous
-        } else {
-            decisions.removeValue(forKey: record.pairID)
-        }
-        if record.previousWasConfirmedKeepBoth {
-            confirmedKeepBothIDs.insert(record.pairID)
-        } else {
-            confirmedKeepBothIDs.remove(record.pairID)
+        withBatchCacheUpdate {
+            if let previous = record.previousFlag {
+                decisions[record.pairID] = previous
+            } else {
+                decisions.removeValue(forKey: record.pairID)
+            }
+            if record.previousWasConfirmedKeepBoth {
+                confirmedKeepBothIDs.insert(record.pairID)
+            } else {
+                confirmedKeepBothIDs.remove(record.pairID)
+            }
         }
         redoStack.append(record)
         persistDecisions(forPairID: record.pairID)
 
-        if pairs.contains(where: { $0.id == record.pairID }) {
+        if pairByID[record.pairID] != nil {
             // Keep activeFilter intact when the undone photo re-enters `filteredPairs` (e.g. Unreviewed filter).
             // Only fall back to `.all` if the undone photo still doesn't match the current filter.
-            if !filteredPairs.contains(where: { $0.id == record.pairID }) {
+            if filteredIndexByID[record.pairID] == nil {
                 activeFilter = .all
             }
             selectPair(id: record.pairID, previousBurstCompareID: previousPairID)
         }
 
-        let name = pairs.first(where: { $0.id == record.pairID })?.baseName ?? record.pairID
+        let name = pairByID[record.pairID]?.baseName ?? record.pairID
         let label = record.previousFlag?.title ?? (record.previousWasConfirmedKeepBoth ? "Keep Both (Kept)" : "Unreviewed")
         showHUD("Undo: \(name) → \(label)")
     }
 
     public func redoLastFlag() {
         guard let record = redoStack.popLast() else { return }
-        let oldFiltered = activeNavigablePairs
-        let oldIndex = oldFiltered.firstIndex(where: { $0.id == record.pairID })
+        let oldIndex = activeNavigableIndex(of: record.pairID)
 
-        if let next = record.newFlag {
-            decisions[record.pairID] = next
-        } else {
-            decisions.removeValue(forKey: record.pairID)
-        }
-        if record.newWasConfirmedKeepBoth {
-            confirmedKeepBothIDs.insert(record.pairID)
-        } else {
-            confirmedKeepBothIDs.remove(record.pairID)
+        withBatchCacheUpdate {
+            if let next = record.newFlag {
+                decisions[record.pairID] = next
+            } else {
+                decisions.removeValue(forKey: record.pairID)
+            }
+            if record.newWasConfirmedKeepBoth {
+                confirmedKeepBothIDs.insert(record.pairID)
+            } else {
+                confirmedKeepBothIDs.remove(record.pairID)
+            }
         }
         undoStack.append(record)
         persistDecisions(forPairID: record.pairID)
 
-        if pairs.contains(where: { $0.id == record.pairID }) {
-            if filteredPairs.contains(where: { $0.id == record.pairID }) {
+        if pairByID[record.pairID] != nil {
+            if filteredIndexByID[record.pairID] != nil {
                 selectPair(id: record.pairID)
             } else {
                 resolveSelectionAfterFlagMutation(
@@ -1596,7 +2024,7 @@ public final class CullingViewModel: ObservableObject {
             }
         }
 
-        let name = pairs.first(where: { $0.id == record.pairID })?.baseName ?? record.pairID
+        let name = pairByID[record.pairID]?.baseName ?? record.pairID
         let label = record.newFlag?.title ?? (record.newWasConfirmedKeepBoth ? "Keep Both (Kept)" : "Unreviewed")
         showHUD("Redo: \(name) → \(label)")
     }
@@ -1620,7 +2048,7 @@ public final class CullingViewModel: ObservableObject {
             return
         }
 
-        if let newIndex = newFiltered.firstIndex(where: { $0.id == mutatedPairID }) {
+        if let newIndex = activeNavigableIndex(of: mutatedPairID) {
             // Photo remained in `newFiltered`
             if shouldAutoAdvance {
                 let nextIdx = min(newIndex + 1, newFiltered.count - 1)
@@ -1643,20 +2071,13 @@ public final class CullingViewModel: ObservableObject {
 
     /// Persists staged & confirmed flags strictly to the individual shoot folder's own `.cull_state.json`.
     private func persistDecisions(forPairID pairID: String) {
-        let targetFolder = allWorkspacePairs.first(where: { $0.id == pairID })?.shootFolderURL
-            ?? pairs.first(where: { $0.id == pairID })?.shootFolderURL
+        let targetFolder = workspacePairByID[pairID]?.shootFolderURL
+            ?? pairByID[pairID]?.shootFolderURL
             ?? currentShootFolder
         guard let targetFolder else { return }
 
         let canonicalTarget = PathMirrorService.canonicalDirectoryURL(targetFolder)
-        let folderPairIDs = Set(
-            allWorkspacePairs
-                .filter { pair in
-                    guard let url = pair.shootFolderURL else { return false }
-                    return PathMirrorService.canonicalDirectoryURL(url) == canonicalTarget
-                }
-                .map(\.id)
-        )
+        let folderPairIDs = workspacePairIDsByFolderPath[canonicalTarget.path] ?? []
         let folderDecisions = decisions.filter { folderPairIDs.contains($0.key) }
         let folderConfirmed = confirmedKeepBothIDs.filter { folderPairIDs.contains($0) }
 
@@ -1681,8 +2102,7 @@ public final class CullingViewModel: ObservableObject {
         imagePipeline.cancelBackgroundPrefetchesAndThumbnails()
 
         let activePairs = pairs
-        let activeIDs = Set(activePairs.map(\.id))
-        let activeDecisions = decisions.filter { activeIDs.contains($0.key) }
+        let activeDecisions = decisions.filter { pairByID[$0.key] != nil }
 
         let multiPlan = executionEngine.buildMultiFolderPlan(
             editingRoot: editingRoot,
@@ -1776,7 +2196,7 @@ public final class CullingViewModel: ObservableObject {
             }
 
             if self.editingRoot != nil {
-                self.loadEditingWorkspace(preservingSelection: true)
+                await self.loadEditingWorkspaceOffMain(preservingSelection: true)
             } else {
                 self.rescanCurrentFolder()
             }
@@ -1792,10 +2212,17 @@ public final class CullingViewModel: ObservableObject {
 
     public func selectPair(id: String, previousBurstCompareID: String? = nil) {
         guard selectedPairID != id else { return }
+        if let oldID = selectedPairID {
+            if let oldIdx = filteredIndexByID[oldID], let newIdx = filteredIndexByID[id], oldIdx != newIdx {
+                lastNavigationDirection = newIdx > oldIdx ? 1 : -1
+            } else if let oldIdx = pairIndexByID[oldID], let newIdx = pairIndexByID[id], oldIdx != newIdx {
+                lastNavigationDirection = newIdx > oldIdx ? 1 : -1
+            }
+        }
         let compareID = previousBurstCompareID ?? selectedPairID
         let stayInSameBurst = areInSameBurst(compareID, id)
 
-        // Immediately cancel any in-flight Stage 2 1:1 full-resolution decodes when moving away
+        // Immediately cancel any in-flight Stage 2 1:1 full-resolution decodes & debounce tasks when moving away
         cancelInFlightFullResolutionLoads()
         selectedPairID = id
 
@@ -1814,11 +2241,12 @@ public final class CullingViewModel: ObservableObject {
     }
 
     public func selectPreviousPair() {
+        lastNavigationDirection = -1
         if isGalleryMode {
             navigateGallery(delta: -1)
             return
         }
-        let visible = filteredPairs
+        let visible = cachedFilteredPairs
         guard !visible.isEmpty else {
             clearActiveSelectionForEmptyFilter()
             return
@@ -1832,11 +2260,12 @@ public final class CullingViewModel: ObservableObject {
     }
 
     public func selectNextPair() {
+        lastNavigationDirection = 1
         if isGalleryMode {
             navigateGallery(delta: 1)
             return
         }
-        let visible = filteredPairs
+        let visible = cachedFilteredPairs
         guard !visible.isEmpty else {
             clearActiveSelectionForEmptyFilter()
             return
@@ -1850,13 +2279,16 @@ public final class CullingViewModel: ObservableObject {
     }
 
     public func navigateGallery(delta: Int) {
-        let items = galleryDisplayItems
+        if delta != 0 {
+            lastNavigationDirection = delta > 0 ? 1 : -1
+        }
+        let items = cachedGalleryDisplayItems
         guard !items.isEmpty else {
             clearActiveSelectionForEmptyFilter()
             return
         }
         guard let currentID = selectedPairID,
-              let idx = items.firstIndex(where: { $0.id == currentID }) else {
+              let idx = galleryIndexByID[currentID] else {
             selectPair(id: items[0].pair.id)
             return
         }
@@ -1873,6 +2305,8 @@ public final class CullingViewModel: ObservableObject {
     }
 
     private func cancelInFlightFullResolutionLoads() {
+        fullResDebounceTask?.cancel()
+        fullResDebounceTask = nil
         rawFullResTask?.cancel()
         jpegFullResTask?.cancel()
         rawFullResTask = nil
@@ -1883,24 +2317,26 @@ public final class CullingViewModel: ObservableObject {
     }
 
     private func updatePrefetchForActiveList() {
-        let visible = filteredPairs
         let maxPx = proxyMaxPixels
         let lens = lensCorrectionEnabled
-        if let idx = currentFilteredIndex, visible.indices.contains(idx) {
-            imagePipeline.updatePrefetchWindow(
-                pairs: visible,
-                currentIndex: idx,
-                lensCorrectionEnabled: lens,
-                proxyMaxPixels: maxPx
-            )
+        let targetPairs: [PhotoPair]
+        let targetIndex: Int
+        if let idx = currentFilteredIndex, cachedFilteredPairs.indices.contains(idx) {
+            targetPairs = cachedFilteredPairs
+            targetIndex = idx
         } else if let allIdx = currentAllIndex, pairs.indices.contains(allIdx) {
-            imagePipeline.updatePrefetchWindow(
-                pairs: pairs,
-                currentIndex: allIdx,
-                lensCorrectionEnabled: lens,
-                proxyMaxPixels: maxPx
-            )
+            targetPairs = pairs
+            targetIndex = allIdx
+        } else {
+            return
         }
+        // V3.4-INTEGRATE: pass direction: lastNavigationDirection, includeRAW: viewerMode != .jpegOnly, includeJPEG: viewerMode != .rawOnly
+        imagePipeline.updatePrefetchWindow(
+            pairs: targetPairs,
+            currentIndex: targetIndex,
+            lensCorrectionEnabled: lens,
+            proxyMaxPixels: maxPx
+        )
     }
 
     public func loadImagesForCurrentPair() {
@@ -1917,22 +2353,45 @@ public final class CullingViewModel: ObservableObject {
         }
 
         updatePrefetchForActiveList()
-        loadStage1RAW(for: pair)
-        loadStage1JPEG(for: pair)
+
+        // Mode-aware Stage 1 decoding: skip RAW decode in JPEG-only mode when JPEG is present,
+        // and skip JPEG decode in RAW-only mode when RAW is present.
+        if viewerMode == .jpegOnly && pair.hasJPEG {
+            currentRAWDecoded = nil
+            isLoadingRAW = false
+        } else {
+            loadStage1RAW(for: pair)
+        }
+
+        if viewerMode == .rawOnly && pair.hasRAW {
+            currentJPEGDecoded = nil
+            isLoadingJPEG = false
+        } else {
+            loadStage1JPEG(for: pair)
+        }
     }
 
     private func reloadActiveRAWForLensCorrectionChange() {
+        fullResDebounceTask?.cancel()
+        fullResDebounceTask = nil
         rawProxyLoadTask?.cancel()
         rawFullResTask?.cancel()
         rawFullResTask = nil
         isUpgradingRAWFullRes = false
         rawLoadError = nil
         guard let pair = currentPair else { return }
+        if viewerMode == .jpegOnly && pair.hasJPEG {
+            currentRAWDecoded = nil
+            isLoadingRAW = false
+            return
+        }
         loadStage1RAW(for: pair)
     }
 
     public func retryCurrentRAWDecode() {
         guard let pair = currentPair, let rawURL = pair.rawURL else { return }
+        fullResDebounceTask?.cancel()
+        fullResDebounceTask = nil
         rawProxyLoadTask?.cancel()
         rawFullResTask?.cancel()
         rawFullResTask = nil
@@ -1945,6 +2404,8 @@ public final class CullingViewModel: ObservableObject {
 
     public func retryCurrentJPEGDecode() {
         guard let pair = currentPair, let jpegURL = pair.jpegURL else { return }
+        fullResDebounceTask?.cancel()
+        fullResDebounceTask = nil
         jpegProxyLoadTask?.cancel()
         jpegFullResTask?.cancel()
         jpegFullResTask = nil
@@ -1974,7 +2435,7 @@ public final class CullingViewModel: ObservableObject {
            ) {
             currentRAWDecoded = cached
             isLoadingRAW = false
-            triggerLazyFullResUpgradeIfNeeded()
+            triggerLazyFullResUpgradeIfNeeded(immediate: true)
             return
         }
 
@@ -1998,7 +2459,7 @@ public final class CullingViewModel: ObservableObject {
                 self.currentRAWDecoded = decoded
                 self.rawLoadError = nil
                 self.isLoadingRAW = false
-                self.triggerLazyFullResUpgradeIfNeeded()
+                self.triggerLazyFullResUpgradeIfNeeded(immediate: true)
             } catch is CancellationError {
                 if self.selectedPairID == expectedID {
                     self.isLoadingRAW = false
@@ -2036,7 +2497,7 @@ public final class CullingViewModel: ObservableObject {
            ) {
             currentJPEGDecoded = cached
             isLoadingJPEG = false
-            triggerLazyFullResUpgradeIfNeeded()
+            triggerLazyFullResUpgradeIfNeeded(immediate: true)
             return
         }
 
@@ -2058,7 +2519,7 @@ public final class CullingViewModel: ObservableObject {
                 self.currentJPEGDecoded = decoded
                 self.jpegLoadError = nil
                 self.isLoadingJPEG = false
-                self.triggerLazyFullResUpgradeIfNeeded()
+                self.triggerLazyFullResUpgradeIfNeeded(immediate: true)
             } catch is CancellationError {
                 if self.selectedPairID == expectedID {
                     self.isLoadingJPEG = false
@@ -2072,8 +2533,52 @@ public final class CullingViewModel: ObservableObject {
         }
     }
 
+    private func anyPaneNeedsFullResUpgrade() -> Bool {
+        guard let pair = currentPair else { return false }
+        if pair.rawURL != nil,
+           let rawDecoded = currentRAWDecoded,
+           !rawDecoded.coversFullResolution,
+           viewerMode != .jpegOnly,
+           rawFullResTask == nil,
+           needsFullResolution(decoded: rawDecoded, transform: rawTransform) {
+            return true
+        }
+        let effectiveJPEGTransform = isMirrorZoomPanEnabled ? rawTransform : jpegTransform
+        if pair.jpegURL != nil,
+           let jpegDecoded = currentJPEGDecoded,
+           !jpegDecoded.coversFullResolution,
+           viewerMode != .rawOnly,
+           jpegFullResTask == nil,
+           needsFullResolution(decoded: jpegDecoded, transform: effectiveJPEGTransform) {
+            return true
+        }
+        return false
+    }
+
     /// Stage 2: Lazily decodes full 1:1 resolution ONLY when the user zooms past the Stage 1 proxy resolution.
-    private func triggerLazyFullResUpgradeIfNeeded() {
+    /// Continuous pinch-zoom / pan gestures debounce by ~120ms; discrete `Z` 1:1 toggles run immediately (`immediate: true`).
+    private func triggerLazyFullResUpgradeIfNeeded(immediate: Bool = false) {
+        fullResDebounceTask?.cancel()
+        fullResDebounceTask = nil
+
+        guard anyPaneNeedsFullResUpgrade() else { return }
+
+        if immediate {
+            performLazyFullResUpgradeIfNeeded()
+            return
+        }
+
+        let expectedPairID = selectedPairID
+        let debounceNs = fullResDebounceNanoseconds
+        fullResDebounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: debounceNs)
+            guard !Task.isCancelled, let self, self.selectedPairID == expectedPairID else { return }
+            self.fullResDebounceTask = nil
+            self.performLazyFullResUpgradeIfNeeded()
+        }
+    }
+
+    private func performLazyFullResUpgradeIfNeeded() {
         guard let pair = currentPair else { return }
 
         // Check RAW pane
@@ -2191,6 +2696,7 @@ public final class CullingViewModel: ObservableObject {
     // MARK: - Viewer Controls & Mirrored Zoom/Pan
 
     public func setViewerMode(_ mode: ViewerMode) {
+        let previousMode = viewerMode
         let exitedGallery = isGalleryMode
         isGalleryMode = false
         viewerMode = mode
@@ -2198,7 +2704,19 @@ public final class CullingViewModel: ObservableObject {
         if exitedGallery {
             loadImagesForCurrentPair()
         } else {
-            triggerLazyFullResUpgradeIfNeeded()
+            if let pair = currentPair {
+                // Immediately load RAW when leaving JPEG-only mode (and JPEG when leaving RAW-only mode)
+                if mode != .jpegOnly && pair.hasRAW && currentRAWDecoded == nil && !isLoadingRAW {
+                    loadStage1RAW(for: pair)
+                }
+                if mode != .rawOnly && pair.hasJPEG && currentJPEGDecoded == nil && !isLoadingJPEG {
+                    loadStage1JPEG(for: pair)
+                }
+            }
+            if previousMode != mode {
+                updatePrefetchForActiveList()
+            }
+            triggerLazyFullResUpgradeIfNeeded(immediate: true)
         }
     }
 
@@ -2218,7 +2736,7 @@ public final class CullingViewModel: ObservableObject {
             jpegTransform = rawTransform
         }
         showHUD(isMirrorZoomPanEnabled ? "Sync Zoom & Pan: ON" : "Sync Zoom & Pan: OFF")
-        triggerLazyFullResUpgradeIfNeeded()
+        triggerLazyFullResUpgradeIfNeeded(immediate: true)
     }
 
     public func updateRAWTransform(_ transform: ViewportTransform) {
@@ -2226,7 +2744,7 @@ public final class CullingViewModel: ObservableObject {
         if isMirrorZoomPanEnabled {
             jpegTransform = transform
         }
-        triggerLazyFullResUpgradeIfNeeded()
+        triggerLazyFullResUpgradeIfNeeded(immediate: false)
     }
 
     public func updateJPEGTransform(_ transform: ViewportTransform) {
@@ -2234,10 +2752,12 @@ public final class CullingViewModel: ObservableObject {
         if isMirrorZoomPanEnabled {
             rawTransform = transform
         }
-        triggerLazyFullResUpgradeIfNeeded()
+        triggerLazyFullResUpgradeIfNeeded(immediate: false)
     }
 
     public func resetZoomToFit() {
+        fullResDebounceTask?.cancel()
+        fullResDebounceTask = nil
         rawTransform = .fit
         jpegTransform = .fit
     }
@@ -2245,23 +2765,23 @@ public final class CullingViewModel: ObservableObject {
     public func toggleFitAndOneToOne() {
         let reference = viewerMode == .jpegOnly ? jpegTransform : rawTransform
         let target: ViewportTransform = reference.isFitToView ? .oneToOne : .fit
-        applyTransformToActivePanes(target)
+        applyTransformToActivePanes(target, immediateFullRes: true)
         showHUD(target.isFitToView ? "Zoom: Fit" : "Zoom: 100% (1:1)")
     }
 
     public func zoomIn() {
         let reference = viewerMode == .jpegOnly ? jpegTransform : rawTransform
         let target = reference.zoomedIn(fitScale: activeFitScale)
-        applyTransformToActivePanes(target)
+        applyTransformToActivePanes(target, immediateFullRes: false)
     }
 
     public func zoomOut() {
         let reference = viewerMode == .jpegOnly ? jpegTransform : rawTransform
         let target = reference.zoomedOut(fitScale: activeFitScale)
-        applyTransformToActivePanes(target)
+        applyTransformToActivePanes(target, immediateFullRes: false)
     }
 
-    private func applyTransformToActivePanes(_ transform: ViewportTransform) {
+    private func applyTransformToActivePanes(_ transform: ViewportTransform, immediateFullRes: Bool = false) {
         switch viewerMode {
         case .rawOnly, .wipe:
             rawTransform = transform
@@ -2273,7 +2793,7 @@ public final class CullingViewModel: ObservableObject {
             rawTransform = transform
             jpegTransform = transform
         }
-        triggerLazyFullResUpgradeIfNeeded()
+        triggerLazyFullResUpgradeIfNeeded(immediate: immediateFullRes)
     }
 
     public func showHUD(_ message: String) {
@@ -2504,19 +3024,15 @@ public final class CullingViewModel: ObservableObject {
             toggleGalleryMode()
             return true
         case "q":
-            isGalleryMode = false
             setViewerMode(.rawOnly)
             return true
         case "w":
-            isGalleryMode = false
             setViewerMode(.jpegOnly)
             return true
         case "e":
-            isGalleryMode = false
             setViewerMode(.split)
             return true
         case "r":
-            isGalleryMode = false
             setViewerMode(.wipe)
             return true
         case "v":
