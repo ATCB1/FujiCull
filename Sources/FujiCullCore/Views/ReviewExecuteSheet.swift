@@ -480,6 +480,10 @@ public struct ReviewExecuteSheet: View {
     // MARK: - Helpers
 
     private func perFolderCountSummary(_ plan: ExecutionPlan) -> String {
+        Self.perFolderCountSummary(plan)
+    }
+
+    internal nonisolated static func perFolderCountSummary(_ plan: ExecutionPlan) -> String {
         var parts: [String] = []
         if plan.jpegsMovingToFinalCount > 0 { parts.append("\(plan.jpegsMovingToFinalCount) final") }
         if plan.totalExportsToMiscCount > 0 { parts.append("\(plan.totalExportsToMiscCount) misc") }

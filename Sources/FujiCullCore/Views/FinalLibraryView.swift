@@ -79,10 +79,7 @@ public struct FinalLibraryView: View {
                             .foregroundStyle(CullTheme.secondaryText)
                     } else {
                         Button("Reset Filters") {
-                            // V3.4-INTEGRATE: call libraryVM.resetFilters()
-                            libraryVM.miscFilter = .all
-                            libraryVM.datePreset = .allTime
-                            libraryVM.searchQuery = ""
+                            libraryVM.resetFilters()
                         }
                     }
                 }
@@ -138,6 +135,7 @@ public struct FinalLibraryView: View {
                                             LibraryPhotoCard(
                                                 item: item,
                                                 thumbnailHeight: CGFloat(libraryVM.thumbnailWidth) * 0.72,
+                                                cacheGeneration: mainVM.cacheGeneration,
                                                 imagePipeline: libraryVM.imagePipeline,
                                                 onOpen: { libraryVM.openLightbox(for: item) },
                                                 onRevealInFinder: { libraryVM.revealInFinder(item.url) }
@@ -655,6 +653,7 @@ public struct FinalLibraryView: View {
                             LibraryFilmstripThumb(
                                 item: item,
                                 isSelected: libraryVM.lightboxItemID == item.id,
+                                cacheGeneration: mainVM.cacheGeneration,
                                 imagePipeline: libraryVM.imagePipeline,
                                 onSelect: {
                                     libraryVM.openLightbox(for: item)
@@ -709,6 +708,7 @@ public struct FinalLibraryView: View {
 private struct LibraryPhotoCard: View {
     let item: LibraryPhotoItem
     let thumbnailHeight: CGFloat
+    let cacheGeneration: Int
     let imagePipeline: ImageCachePipeline
     let onOpen: () -> Void
     let onRevealInFinder: () -> Void
@@ -788,8 +788,7 @@ private struct LibraryPhotoCard: View {
             Button("Open Full View", action: onOpen)
             Button("Reveal in Finder", action: onRevealInFinder)
         }
-        // V3.4-INTEGRATE: append viewModel.cacheGeneration to thumbnail task id
-        .task(id: "\(item.url.path)-\(requestPx)") {
+        .task(id: "\(item.url.path)-\(requestPx)-\(cacheGeneration)") {
             if let cached = imagePipeline.cachedThumbnail(for: item.url, maxPixelSize: requestPx) {
                 thumb = cached
                 return
@@ -809,6 +808,7 @@ private struct LibraryPhotoCard: View {
 private struct LibraryFilmstripThumb: View {
     let item: LibraryPhotoItem
     let isSelected: Bool
+    let cacheGeneration: Int
     let imagePipeline: ImageCachePipeline
     let onSelect: () -> Void
 
@@ -867,8 +867,7 @@ private struct LibraryFilmstripThumb: View {
         )
         .contentShape(Rectangle())
         .onTapGesture(perform: onSelect)
-        // V3.4-INTEGRATE: append viewModel.cacheGeneration to thumbnail task id
-        .task(id: item.url.path) {
+        .task(id: "\(item.url.path)-\(cacheGeneration)") {
             if let cached = imagePipeline.cachedThumbnail(for: item.url, maxPixelSize: 220) {
                 thumb = cached
                 return

@@ -2,7 +2,13 @@
 
 Native macOS 14+ photo culling, Final Photo Library browser, and SD-card importing application built in Swift and SwiftUI (Swift Package Manager, zero third-party dependencies) for comparing and sorting Fujifilm RAW+JPEG pairs prior to editing in Lightroom Classic.
 
-## Key Features (V3.3)
+## Key Features (V3.4)
+
+- **High-Throughput Performance & Stability (V3.4)**:
+  - **Decode & Disk Cache Pipeline**: Process-wide shared bounded RAW decode pool (`BoundedDecodePool.shared`), waiter ref-counting for shared in-flight decodes (cancelling a prefetch or duplicate waiter never aborts an active viewer decode), asynchronous low-priority proxy disk-cache writes off the foreground display path, direction- & viewer-mode-aware prefetching (`.jpegOnly` skips RAW decode/prefetch; `.rawOnly` skips JPEG decode/prefetch), cached `FileFingerprint` reuse, and faster smart JPEG compression (`0.82` initial probe + `autoreleasepool` scoping + `FileHandle` leak fix).
+  - **Zero-Allocation EXIF Dates & Low-Syscall Scanners**: Pure-Swift zero-allocation EXIF date parser, fast date-only `parseCaptureDateFast` probing across SD card, Final Library, and Rename/Merge scanners, lightweight `parseBurstProbe` background burst scanning isolated from the full metadata inspector cache, elimination of redundant RAW re-opens on non-burst paired shots, and reduced `realpath()` syscalls with `autoreleasepool` chunking.
+  - **Memoized ViewModel Caches & Off-Main Loading**: Single-pass O(N) derived caches across `CullingViewModel`, `FinalLibraryViewModel`, and `SDCardImportViewModel`, non-blocking async startup workspace & sheet loading, 120ms debounced zoom 1:1 full-res upgrades (instant on `Z`), `FinalLibraryViewModel` custom date range preservation on refresh + `resetFilters()`, and generation-keyed thumbnail invalidation (`cacheGeneration`).
+  - **Viewport & UI Polish**: `PhotoViewportNSView` state-equality short-circuiting and fast-path cursor tracking, balanced `NSCursor` push/pop lifecycle across split & importer handles, off-main `SettingsSheet` cache stats calculation, and accurate per-folder `Keep RAW Only` counts alongside `Keep Both` in **Review & Execute**.
 
 - **Rock-Solid Bounded RAW Decoding & Isolated Review & Execute**:
   - Dedicated bounded GCD decode worker pool (capped at 2 concurrent RAW decodes with isolated per-worker Metal `CIContext` instances, strict `autoreleasepool` scoping, immediate task cancellation, and 12-second per-image timeout with embedded-preview fallback and Retry Decode button).

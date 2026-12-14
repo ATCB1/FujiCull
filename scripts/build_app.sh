@@ -9,8 +9,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="FujiCull"
 BUNDLE_ID="com.fujicull.app"
-VERSION="3.3"
-BUILD_NUM="6"
+VERSION="3.4"
+BUILD_NUM="7"
 INSTALL=false
 
 for arg in "$@"; do
@@ -22,10 +22,16 @@ done
 
 cd "$ROOT_DIR"
 
-echo "==> Building $APP_NAME (Release)…"
-swift build -c release
+SWIFT_BUILD_EXTRA_ARGS=()
+if [[ -n "${SWIFTPM_BUILD_ARGS:-}" ]]; then
+  # shellcheck disable=SC2206
+  SWIFT_BUILD_EXTRA_ARGS=(${SWIFTPM_BUILD_ARGS})
+fi
 
-BIN_DIR="$(swift build -c release --show-bin-path)"
+echo "==> Building ${APP_NAME} (Release)…"
+swift build -c release ${SWIFT_BUILD_EXTRA_ARGS[@]+"${SWIFT_BUILD_EXTRA_ARGS[@]}"}
+
+BIN_DIR="$(swift build -c release ${SWIFT_BUILD_EXTRA_ARGS[@]+"${SWIFT_BUILD_EXTRA_ARGS[@]}"} --show-bin-path)"
 EXECUTABLE="$BIN_DIR/$APP_NAME"
 if [[ ! -f "$EXECUTABLE" ]]; then
   echo "Error: Release executable not found at $EXECUTABLE" >&2
@@ -41,7 +47,7 @@ fi
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 
-echo "==> Assembling $APP_BUNDLE…"
+echo "==> Assembling ${APP_BUNDLE}…"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
@@ -91,14 +97,14 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-echo "==> Ad-hoc code signing $APP_BUNDLE…"
+echo "==> Ad-hoc code signing ${APP_BUNDLE}…"
 codesign --force --deep --sign - "$APP_BUNDLE"
 
 echo "==> Built: $APP_BUNDLE"
 
 if [[ "$INSTALL" == "true" ]]; then
   TARGET="/Applications/$APP_NAME.app"
-  echo "==> Installing to $TARGET…"
+  echo "==> Installing to ${TARGET}…"
   rm -rf "$TARGET"
   cp -R "$APP_BUNDLE" "$TARGET"
   # Touch bundle so Finder & Dock immediately pick up the fresh AppIcon.icns

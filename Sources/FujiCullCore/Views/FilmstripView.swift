@@ -206,6 +206,7 @@ public struct FilmstripView: View {
                                 isConfirmedKeepBoth: viewModel.isConfirmedKeepBoth(pair.id),
                                 burstGroup: burst,
                                 isSelected: viewModel.selectedPairID == pair.id,
+                                cacheGeneration: viewModel.cacheGeneration,
                                 imagePipeline: viewModel.imagePipeline
                             )
                             .id(pair.id)
@@ -246,6 +247,7 @@ private struct FilmstripItemView: View {
     let isConfirmedKeepBoth: Bool
     let burstGroup: BurstGroup?
     let isSelected: Bool
+    let cacheGeneration: Int
     let imagePipeline: ImageCachePipeline
 
     @ViewState private var thumbnail: CGImage?
@@ -352,8 +354,7 @@ private struct FilmstripItemView: View {
                         .stroke(isSelected ? CullTheme.primaryText.opacity(0.8) : Color.clear, lineWidth: 1.5)
                 )
         )
-        // V3.4-INTEGRATE: append viewModel.cacheGeneration to thumbnail task id
-        .task(id: pair.thumbnailSourceURL) {
+        .task(id: "\(pair.thumbnailSourceURL?.path ?? "")-\(cacheGeneration)") {
             guard let sourceURL = pair.thumbnailSourceURL else {
                 thumbnail = nil
                 return

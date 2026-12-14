@@ -1776,4 +1776,679 @@ struct FujiCullTests {
         #expect(importVM.currentGroups.first?.id == originalGroupID)
         #expect(importVM.currentGroups.first?.customDescription == "My Trip")
     }
+
+    // MARK: - V3.4 Tests: Waiter Ref-Counting, Fast EXIF & Burst Probe, Memoized ViewModels, Mode-Aware Decode & UI Fixes
+
+    /// Helper creating a valid JPEG file on disk with optional EXIF capture date/subseconds and high-frequency content.
+    private func writeSyntheticJPEG(
+        to url: URL,
+        width: Int = 640,
+        height: Int = 480,
+        exifDateTimeOriginal: String? = nil,
+        exifSubsecOriginal: String? = nil,
+        quality: CGFloat = 0.92,
+        noisy: Bool = false
+    ) throws {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        if noisy {
+            pixels.withUnsafeMutableBytes { rawBuf in
+                let words = rawBuf.bindMemory(to: UInt64.self)
+                var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+                for i in 0..<words.count {
+                    state ^= state << 13
+                    state ^= state >> 7
+                    state ^= state << 17
+                    // Set alpha bytes (bytes 3 and 7) to 0xFF
+                    words[i] = state | 0xFF00_0000_FF00_0000
+                }
+            }
+        } else {
+            pixels.withUnsafeMutableBytes { rawBuf in
+                let u32 = rawBuf.bindMemory(to: UInt32.self)
+                for y in 0..<height {
+                    let g = UInt32((y * 255) / max(1, height - 1)) << 8
+                    let rowStart = y * width
+                    for x in 0..<width {
+                        let r = UInt32((x * 255) / max(1, width - 1))
+                        u32[rowStart + x] = 0xFF00_0000 | g | r
+                    }
+                }
+            }
+        }
+
+        let cgImage: CGImage = try pixels.withUnsafeMutableBytes { rawBuf in
+            let ctx = try #require(
+                CGContext(
+                    data: rawBuf.baseAddress,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: width * 4,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                )
+            )
+            return try #require(ctx.makeImage())
+        }
+
+        let dest = try #require(
+            CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
+        )
+        var props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        if let exifDateTimeOriginal {
+            var exifDict: [CFString: Any] = [
+                kCGImagePropertyExifDateTimeOriginal: exifDateTimeOriginal
+            ]
+            if let exifSubsecOriginal {
+                exifDict[kCGImagePropertyExifSubsecTimeOriginal] = exifSubsecOriginal
+            }
+            props[kCGImagePropertyExifDictionary] = exifDict
+        }
+        CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
+        #expect(CGImageDestinationFinalize(dest))
+    }
+
+    @Test func v34SharedInFlightDecodeWaiterRefCountingAndDiskCacheFingerprint() async throws {
+        try await withTempDirectory { dir in
+            let cacheDir = dir.appendingPathComponent("PreviewCache", isDirectory: true)
+            let diskCache = PreviewDiskCache(cacheDirectory: cacheDir)
+            let pipeline = ImageCachePipeline(diskCache: diskCache)
+
+            // Create a large JPEG so the decode stays in-flight long enough for concurrent waiters to share it.
+            let jpegURL = dir.appendingPathComponent("DSCF3401.JPG")
+            try writeSyntheticJPEG(to: jpegURL, width: 1600, height: 1200, quality: 0.95, noisy: true)
+
+            // 1. Concurrent proxy waiters: cancelling waiter 1 MUST NOT cancel waiter 2!
+            let waiter1 = Task {
+                try await pipeline.loadProxyImage(
+                    for: jpegURL,
+                    role: .jpeg,
+                    lensCorrectionEnabled: false,
+                    maxPixelSize: 1200,
+                    priority: .utility
+                )
+            }
+            let waiter2 = Task {
+                try await pipeline.loadProxyImage(
+                    for: jpegURL,
+                    role: .jpeg,
+                    lensCorrectionEnabled: false,
+                    maxPixelSize: 1200,
+                    priority: .userInitiated
+                )
+            }
+
+            // Cancel waiter 1 immediately while waiter 2 stays active.
+            waiter1.cancel()
+            let decoded2 = try await waiter2.value
+            #expect(decoded2.image.width > 0)
+            #expect(decoded2.image.height > 0)
+            #expect(decoded2.nativePixelSize == CGSize(width: 1600, height: 1200))
+            _ = try? await waiter1.value
+
+            // Wait briefly for the asynchronous low-priority disk cache write to land on disk,
+            // then verify PreviewDiskCache with explicit FileFingerprint matches the computed key.
+            try await Task.sleep(nanoseconds: 250_000_000)
+            let fp = try #require(FileFingerprint.current(for: jpegURL))
+            let keyAuto = diskCache.cacheKey(
+                for: jpegURL,
+                role: .jpeg,
+                lensCorrectionEnabled: false,
+                maxPixelSize: 1200
+            )
+            let keyWithFP = diskCache.cacheKey(
+                for: jpegURL,
+                role: .jpeg,
+                lensCorrectionEnabled: false,
+                maxPixelSize: 1200,
+                fingerprint: fp
+            )
+            #expect(keyAuto == keyWithFP)
+            let diskHit = diskCache.loadProxy(
+                for: jpegURL,
+                role: .jpeg,
+                lensCorrectionEnabled: false,
+                maxPixelSize: 1200,
+                fingerprint: fp
+            )
+            #expect(diskHit != nil)
+
+            // 2. Prefetch cancellation MUST NOT cancel a foreground waiter on the same file!
+            let jpegURL2 = dir.appendingPathComponent("DSCF3402.JPG")
+            try writeSyntheticJPEG(to: jpegURL2, width: 1600, height: 1200, quality: 0.95, noisy: true)
+            let pair0 = PhotoPair(id: "p0", baseName: "DSCF3401", rawURL: nil, jpegURL: jpegURL)
+            let pair1 = PhotoPair(id: "p1", baseName: "DSCF3402", rawURL: nil, jpegURL: jpegURL2)
+
+            pipeline.updatePrefetchWindow(
+                pairs: [pair0, pair1],
+                currentIndex: 0,
+                lensCorrectionEnabled: false,
+                proxyMaxPixels: 1200,
+                direction: 1,
+                includeRAW: false,
+                includeJPEG: true
+            )
+            let foregroundTask = Task {
+                try await pipeline.loadProxyImage(
+                    for: jpegURL2,
+                    role: .jpeg,
+                    lensCorrectionEnabled: false,
+                    maxPixelSize: 1200,
+                    priority: .userInitiated
+                )
+            }
+            // Cancel all prefetches immediately by passing an empty prefetch window
+            pipeline.updatePrefetchWindow(
+                pairs: [],
+                currentIndex: 0,
+                lensCorrectionEnabled: false,
+                proxyMaxPixels: 1200
+            )
+            let fgDecoded = try await foregroundTask.value
+            #expect(fgDecoded.nativePixelSize == CGSize(width: 1600, height: 1200))
+
+            // 3. Concurrent thumbnail waiters: cancelling waiter A must not abort waiter B.
+            let thumbA = Task { await pipeline.loadThumbnail(for: jpegURL2, maxPixelSize: 240) }
+            let thumbB = Task { await pipeline.loadThumbnail(for: jpegURL2, maxPixelSize: 240) }
+            thumbA.cancel()
+            let thumbImageB = await thumbB.value
+            #expect(thumbImageB != nil)
+            _ = await thumbA.value
+        }
+    }
+
+    @Test func v34ZeroAllocationEXIFDateParserParityAndFastDateProbe() async throws {
+        // 1. Parity with DateFormatter across standard timestamps, subseconds, leap years, and invalid strings
+        let referenceFormatter = DateFormatter()
+        referenceFormatter.locale = Locale(identifier: "en_US_POSIX")
+        referenceFormatter.timeZone = TimeZone.current
+        referenceFormatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+
+        let validSamples: [(raw: String, subsec: String?, expectedDisplay: String, expectedFrac: Double)] = [
+            ("2026:12:14 17:05:42", nil, "2026-12-14 17:05:42", 0.0),
+            ("2026:12:14 17:05:42", "375", "2026-12-14 17:05:42", 0.375),
+            ("2026:12:14 17:05:42.25", nil, "2026-12-14 17:05:42", 0.25),
+            ("2024:02:29 23:59:59", nil, "2024-02-29 23:59:59", 0.0),
+            ("2000:02:29 12:00:00", "5", "2000-02-29 12:00:00", 0.5),
+            ("2026:07:04 00:00:00", nil, "2026-07-04 00:00:00", 0.0)
+        ]
+
+        for sample in validSamples {
+            let (parsedDate, display) = MetadataParser.parseEXIFDate(sample.raw, subsec: sample.subsec)
+            let actual = try #require(parsedDate)
+            let baseRaw = String(sample.raw.prefix(19))
+            let expectedBase = try #require(referenceFormatter.date(from: baseRaw))
+            let expected = expectedBase.addingTimeInterval(sample.expectedFrac)
+            #expect(abs(actual.timeIntervalSince1970 - expected.timeIntervalSince1970) < 1e-6)
+            #expect(display == sample.expectedDisplay)
+        }
+
+        let invalidSamples = [
+            "",
+            "0000:00:00 00:00:00",
+            "2026:02:29 12:00:00", // non-leap year
+            "1900:02:29 12:00:00", // century non-leap year
+            "2026:13:01 00:00:00",
+            "2026:04:31 12:00:00",
+            "2026:12:14 24:00:00",
+            "2026-12-14 17:05:42", // dashes instead of EXIF colons
+            "not-a-date"
+        ]
+        for bad in invalidSamples {
+            let (parsedDate, _) = MetadataParser.parseEXIFDate(bad, subsec: nil)
+            #expect(parsedDate == nil)
+        }
+
+        // 2. Synthetic EXIF JPEG: parseCaptureDateFast matches full parseFile bit-for-bit
+        let parser = MetadataParser()
+        try await withTempDirectory { dir in
+            let jpgURL = dir.appendingPathComponent("exif_date_test.jpg")
+            try writeSyntheticJPEG(
+                to: jpgURL,
+                width: 120,
+                height: 80,
+                exifDateTimeOriginal: "2026:08:19 14:32:07",
+                exifSubsecOriginal: "45"
+            )
+            let fastDate = try #require(parser.parseCaptureDateFast(at: jpgURL))
+            let fullMeta = parser.parseFile(at: jpgURL)
+            let fullDate = try #require(fullMeta.captureDate)
+            #expect(abs(fastDate.timeIntervalSince1970 - fullDate.timeIntervalSince1970) < 1e-6)
+            #expect(fullMeta.captureDateDisplay == "2026-08-19 14:32:07")
+        }
+
+        // 3. Real Fujifilm RAF & JPG samples parity (when available locally)
+        let realSamples = [
+            URL(fileURLWithPath: "/Users/avi/Desktop/photography/Editing/10-12-26/JPEG/DSCF1588.JPG"),
+            URL(fileURLWithPath: "/Users/avi/Desktop/photography/Editing/10-12-26/DSCF1588.RAF"),
+            URL(fileURLWithPath: "/Users/avi/Desktop/photography/Final/10-12-26/DSCF9908.JPG")
+        ]
+        for url in realSamples where FileManager.default.fileExists(atPath: url.path) {
+            let fastDate = try #require(parser.parseCaptureDateFast(at: url))
+            let fullDate = try #require(parser.parseFile(at: url).captureDate)
+            #expect(abs(fastDate.timeIntervalSince1970 - fullDate.timeIntervalSince1970) < 1e-6)
+        }
+    }
+
+    @Test func v34ParsePairSkipsRedundantRAWFallbackAndBurstProbeIsLightweight() async throws {
+        let parser = MetadataParser()
+
+        // 1. Always-run synthetic check: parseBurstProbe extracts captureDate & display while skipping
+        //    RAW pixel dimensions and file-size stat work.
+        try await withTempDirectory { dir in
+            let jpgURL = dir.appendingPathComponent("DSCF5001.JPG")
+            let rawURL = dir.appendingPathComponent("DSCF5001.RAF")
+            try writeSyntheticJPEG(
+                to: jpgURL,
+                width: 160,
+                height: 120,
+                exifDateTimeOriginal: "2026:11:03 09:15:22",
+                exifSubsecOriginal: "12"
+            )
+            try Data("dummy-raw-payload".utf8).write(to: rawURL)
+
+            let pair = PhotoPair(id: "dscf5001", baseName: "DSCF5001", rawURL: rawURL, jpegURL: jpgURL)
+            let probe = parser.parseBurstProbe(for: pair)
+            #expect(probe.captureDate != nil)
+            #expect(probe.captureDateDisplay == "2026-11-03 09:15:22")
+            #expect(probe.pixelWidth == nil)
+            #expect(probe.pixelHeight == nil)
+            #expect(probe.rawFileSizeBytes == nil)
+            #expect(probe.jpegFileSizeBytes == nil)
+        }
+
+        // 2. Real Fujifilm X-S20 check (when local sample library exists):
+        //    Pair non-burst DSCF1588.JPG (hasFujifilmMetadata == true, sequenceNumber == nil)
+        //    with burst DSCF1641.RAF (sequenceNumber == 1, driveMode == 1).
+        //    Because v3.4 removed `|| meta.sequenceNumber == nil`, parsePair MUST NOT redundantly
+        //    parse the RAF's MakerNote when the JPEG already has Fujifilm metadata & captureDate!
+        let nonBurstJPG = URL(fileURLWithPath: "/Users/avi/Desktop/photography/Editing/10-12-26/JPEG/DSCF1588.JPG")
+        let burstRAF = URL(fileURLWithPath: "/Users/avi/Desktop/photography/Editing/10-12-26/DSCF1641.RAF")
+        if FileManager.default.fileExists(atPath: nonBurstJPG.path),
+           FileManager.default.fileExists(atPath: burstRAF.path) {
+            let syntheticPair = PhotoPair(
+                id: "nonburst-check",
+                baseName: "DSCF1588",
+                rawURL: burstRAF,
+                jpegURL: nonBurstJPG
+            )
+            let fullMeta = parser.parsePair(syntheticPair)
+            #expect(fullMeta.hasFujifilmMetadata)
+            #expect(fullMeta.filmSimulation == "Nostalgic Neg.")
+            #expect(fullMeta.sequenceNumber == nil) // Proves burstRAF MakerNote was NOT redundantly parsed!
+            #expect(fullMeta.pixelWidth == 6240)
+            #expect(fullMeta.pixelHeight == 4160)
+
+            // parseBurstProbe on paired shot skips RAW dimensions, file sizes, and non-burst recipe tags
+            let pairedProbe = parser.parseBurstProbe(for: syntheticPair)
+            #expect(pairedProbe.captureDate != nil)
+            #expect(pairedProbe.pixelWidth == nil)
+            #expect(pairedProbe.rawFileSizeBytes == nil)
+            #expect(pairedProbe.filmSimulation == nil)
+
+            // parseBurstProbe on RAW-only burst shot extracts captureDate + Fujifilm burst tags
+            let rawOnlyBurst = PhotoPair(
+                id: "burst-raf",
+                baseName: "DSCF1641",
+                rawURL: burstRAF,
+                jpegURL: nil
+            )
+            let burstProbe = parser.parseBurstProbe(for: rawOnlyBurst)
+            #expect(burstProbe.captureDate != nil)
+            #expect(burstProbe.sequenceNumber == 1)
+            #expect(burstProbe.driveMode == 1)
+            #expect(burstProbe.pixelWidth == nil)
+            #expect(burstProbe.rawFileSizeBytes == nil)
+        }
+    }
+
+    @MainActor
+    @Test func v34MemoizedViewModelsCachesResetFiltersCacheGenerationAndPreservedCustomDateRange() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FujiCullTests-v34Memo-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        do {
+            let editingRoot = root.appendingPathComponent("EDITING", isDirectory: true)
+            let finalRoot = root.appendingPathComponent("FINAL", isDirectory: true)
+            let shootA = editingRoot.appendingPathComponent("2026-10-01", isDirectory: true)
+            let shootAJPEGs = editingRoot.appendingPathComponent("jpegs/2026-10-01", isDirectory: true)
+            let shootB = editingRoot.appendingPathComponent("2026-10-02", isDirectory: true)
+            let shootBJPEGs = editingRoot.appendingPathComponent("jpegs/2026-10-02", isDirectory: true)
+            let finalShoot = finalRoot.appendingPathComponent("2026-10-01", isDirectory: true)
+            let finalMisc = finalShoot.appendingPathComponent("misc", isDirectory: true)
+
+            for dir in [shootA, shootAJPEGs, shootB, shootBJPEGs, finalShoot, finalMisc] {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+
+            let rawA1 = shootA.appendingPathComponent("DSCF0001.RAF")
+            let jpgA1 = shootAJPEGs.appendingPathComponent("DSCF0001.JPG")
+            let rawA2 = shootA.appendingPathComponent("DSCF0002.RAF")
+            let jpgA2 = shootAJPEGs.appendingPathComponent("DSCF0002.JPG")
+            let rawB1 = shootB.appendingPathComponent("DSCF0003.RAF")
+            let jpgB1 = shootBJPEGs.appendingPathComponent("DSCF0003.JPG")
+            let libPhoto1 = finalShoot.appendingPathComponent("IMG_0001.JPG")
+            let libPhoto2 = finalShoot.appendingPathComponent("IMG_0002.JPG")
+            let libMisc1 = finalMisc.appendingPathComponent("IMG_0003.JPG")
+
+            try await Task.detached(priority: .userInitiated) {
+                try Data("ra1".utf8).write(to: rawA1)
+                try self.writeSyntheticJPEG(to: jpgA1, width: 120, height: 80)
+                try Data("ra2".utf8).write(to: rawA2)
+                try self.writeSyntheticJPEG(to: jpgA2, width: 120, height: 80)
+                try Data("rb1".utf8).write(to: rawB1)
+                try self.writeSyntheticJPEG(to: jpgB1, width: 120, height: 80)
+                try self.writeSyntheticJPEG(to: libPhoto1, width: 80, height: 60, exifDateTimeOriginal: "2026:10:01 10:00:00")
+                try self.writeSyntheticJPEG(to: libPhoto2, width: 80, height: 60, exifDateTimeOriginal: "2026:10:05 12:00:00")
+                try self.writeSyntheticJPEG(to: libMisc1, width: 80, height: 60, exifDateTimeOriginal: "2026:10:10 15:00:00")
+            }.value
+
+            // 1. CullingViewModel memoized caches, per-folder counts & cacheGeneration bumps
+            let suiteName = "FujiCullTest.v34Memo.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let pipeline = ImageCachePipeline(
+                diskCache: PreviewDiskCache(cacheDirectory: root.appendingPathComponent("Cache", isDirectory: true))
+            )
+            let vm = CullingViewModel(bookmarkStore: BookmarkStore(defaults: defaults), imagePipeline: pipeline)
+            vm.autoAdvanceOnFlag = false
+            vm.setEditingRoot(editingRoot)
+
+            #expect(vm.pairs.count == 3)
+            #expect(vm.count(for: FilmstripFilter.all) == 3)
+            #expect(vm.count(for: FilmstripFilter.unreviewed) == 3)
+            #expect(vm.pendingActionCount == 0)
+
+            let pairA1 = try #require(vm.pairs.first(where: { $0.baseName == "DSCF0001" }))
+            let pairA2 = try #require(vm.pairs.first(where: { $0.baseName == "DSCF0002" }))
+            let pairB1 = try #require(vm.pairs.first(where: { $0.baseName == "DSCF0003" }))
+
+            vm.selectPair(id: pairA1.id)
+            vm.stageFlag(.keepRAW)
+            vm.selectPair(id: pairA2.id)
+            vm.stageFlag(.keepJPEG)
+            vm.selectPair(id: pairB1.id)
+            vm.stageFlag(.discard)
+
+            #expect(vm.pendingActionCount == 3)
+            #expect(vm.count(for: CullFlag.keepRAW) == 1)
+            #expect(vm.count(for: CullFlag.keepJPEG) == 1)
+            #expect(vm.count(for: CullFlag.discard) == 1)
+            #expect(vm.count(for: FilmstripFilter.unreviewed) == 0)
+            #expect(vm.pendingActionCount(inRelativeFolder: "2026-10-01") == 2)
+            #expect(vm.pendingActionCount(inRelativeFolder: "2026-10-02") == 1)
+
+            vm.setFilter(.keepRAW)
+            #expect(vm.filteredPairs.map(\.id) == [pairA1.id])
+            #expect(vm.galleryDisplayItems.map(\.id) == [pairA1.id])
+            vm.setFilter(.all)
+
+            // cacheGeneration bumps on clearPreviewDiskCache and when a cached file changes on disk during Cmd+R refresh
+            let gen0 = vm.cacheGeneration
+            vm.clearPreviewDiskCache()
+            #expect(vm.cacheGeneration == gen0 + 1)
+
+            // Warm thumbnail cache for jpgA1, modify jpgA1 on disk, then refresh -> stale entry evicted & cacheGeneration bumped
+            _ = await pipeline.loadThumbnail(for: jpgA1, maxPixelSize: 240)
+            try await Task.detached(priority: .userInitiated) {
+                try self.writeSyntheticJPEG(to: jpgA1, width: 200, height: 140, quality: 0.96, noisy: true)
+            }.value
+            let genBeforeRefresh = vm.cacheGeneration
+            await vm.refreshWorkspaceAndLibraryAsync()
+            #expect(vm.cacheGeneration > genBeforeRefresh)
+
+            // 2. FinalLibraryViewModel memoized counts/filters, refresh preserving custom date range & resetFilters()
+            let libraryVM = FinalLibraryViewModel(imagePipeline: pipeline)
+            libraryVM.refresh(finalRoot: finalRoot)
+            for _ in 0..<80 where libraryVM.isScanning {
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            #expect(!libraryVM.isScanning)
+            #expect(libraryVM.allItems.count == 3)
+            #expect(libraryVM.totalFinalOnlyCount == 2)
+            #expect(libraryVM.totalMiscOnlyCount == 1)
+            #expect(libraryVM.photoCountByDayKey["2026-10-01"] == 1)
+            #expect(libraryVM.photoCountByDayKey["2026-10-05"] == 1)
+            #expect(libraryVM.photoCountByDayKey["2026-10-10"] == 1)
+            #expect(libraryVM.groupedSections.count == 3)
+
+            // Filter by miscOnly + search
+            libraryVM.miscFilter = .miscOnly
+            #expect(libraryVM.filteredItems.map(\.baseName) == ["IMG_0003"])
+            libraryVM.miscFilter = .all
+            libraryVM.searchQuery = "IMG_0002"
+            #expect(libraryVM.filteredItems.map(\.baseName) == ["IMG_0002"])
+            libraryVM.searchQuery = ""
+
+            // Choose a custom date range covering ONLY Oct 4..6, then refresh the same finalRoot:
+            // customStartDate and customEndDate MUST be preserved across refresh!
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = TimeZone.current
+            let userStart = cal.date(from: DateComponents(year: 2026, month: 10, day: 4, hour: 0))!
+            let userEnd = cal.date(from: DateComponents(year: 2026, month: 10, day: 6, hour: 23))!
+            libraryVM.datePreset = .customRange
+            libraryVM.customStartDate = userStart
+            libraryVM.customEndDate = userEnd
+            #expect(libraryVM.filteredItems.map(\.baseName) == ["IMG_0002"])
+
+            libraryVM.refresh(finalRoot: finalRoot)
+            for _ in 0..<80 where libraryVM.isScanning {
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            #expect(abs(libraryVM.customStartDate.timeIntervalSince1970 - userStart.timeIntervalSince1970) < 1.0)
+            #expect(abs(libraryVM.customEndDate.timeIntervalSince1970 - userEnd.timeIntervalSince1970) < 1.0)
+            #expect(libraryVM.filteredItems.map(\.baseName) == ["IMG_0002"])
+
+            // resetFilters() resets miscFilter, datePreset, searchQuery AND restores custom date span
+            libraryVM.miscFilter = .finalOnly
+            libraryVM.searchQuery = "0002"
+            libraryVM.resetFilters()
+            #expect(libraryVM.miscFilter == .all)
+            #expect(libraryVM.datePreset == .allTime)
+            #expect(libraryVM.searchQuery == "")
+            #expect(libraryVM.filteredItems.count == 3)
+            #expect(cal.isDate(libraryVM.customStartDate, inSameDayAs: cal.date(from: DateComponents(year: 2026, month: 10, day: 1))!))
+            #expect(cal.isDate(libraryVM.customEndDate, inSameDayAs: cal.date(from: DateComponents(year: 2026, month: 10, day: 10))!))
+
+            // 3. SDCardImportViewModel memoized selection totals, scroll buckets & in-place group description edit
+            let importVM = SDCardImportViewModel(
+                editingRoot: editingRoot,
+                dayCutoffHour: 4,
+                scrollSpanDays: 1,
+                imagePipeline: pipeline,
+                onDayCutoffChanged: { _ in }
+            )
+            let d1 = cal.date(from: DateComponents(year: 2026, month: 10, day: 1, hour: 12))!
+            let d2 = cal.date(from: DateComponents(year: 2026, month: 10, day: 3, hour: 14))!
+            importVM.allScannedItems = [
+                ImportPhotoItem(id: "i1", baseName: "DSCF0001", rawURL: rawA1, jpegURL: jpgA1, captureDate: d1, hasEXIFDate: true, totalSizeBytes: 1_000),
+                ImportPhotoItem(id: "i2", baseName: "DSCF0002", rawURL: rawA2, jpegURL: nil, captureDate: d2, hasEXIFDate: true, totalSizeBytes: 2_500)
+            ]
+            #expect(importVM.availableShootingDays == ["2026-10-01", "2026-10-03"])
+            #expect(importVM.scrollBuckets.count == 2)
+            #expect(importVM.photoCountByDayKey["2026-10-01"] == 1)
+            #expect(importVM.photoCountByDayKey["2026-10-03"] == 1)
+
+            importVM.selectAllVisible()
+            #expect(importVM.selectedTotalBytes == 3_500)
+            #expect(importVM.selectedTotalFiles == 3) // 1 paired (2 files) + 1 RAW-only (1 file)
+            importVM.rebuildDefaultGroupsFromSelection()
+            #expect(importVM.currentGroups.count == 2)
+            let g0ID = importVM.currentGroups[0].id
+            let g1ID = importVM.currentGroups[1].id
+            importVM.setDescription("Kyoto", forGroupID: g0ID)
+            #expect(importVM.currentGroups[0].id == g0ID)
+            #expect(importVM.currentGroups[1].id == g1ID)
+            #expect(importVM.currentGroups[0].computedFolderName == "2026-10-01 - Kyoto")
+        }
+    }
+
+    @MainActor
+    @Test func v34ModeAwareDecodingAndJPEGCompressionConvergence() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FujiCullTests-v34Mode-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        do {
+            let editingRoot = root.appendingPathComponent("EDITING", isDirectory: true)
+            let shoot = editingRoot.appendingPathComponent("2026-10-01", isDirectory: true)
+            let jpegs = editingRoot.appendingPathComponent("jpegs/2026-10-01", isDirectory: true)
+            try FileManager.default.createDirectory(at: shoot, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: jpegs, withIntermediateDirectories: true)
+
+            let rawURL = shoot.appendingPathComponent("DSCF6001.RAF")
+            let jpgURL = jpegs.appendingPathComponent("DSCF6001.JPG")
+            // Dummy unreadable RAW + valid synthetic JPEG lets us deterministically detect whether RAW decode ran.
+            try await Task.detached(priority: .userInitiated) {
+                try Data("synthetic-invalid-raf".utf8).write(to: rawURL)
+                try self.writeSyntheticJPEG(to: jpgURL, width: 320, height: 240, exifDateTimeOriginal: "2026:10:01 11:22:33")
+            }.value
+
+            let suiteName = "FujiCullTest.v34ModeAware.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let pipeline = ImageCachePipeline(
+                diskCache: PreviewDiskCache(cacheDirectory: root.appendingPathComponent("Cache", isDirectory: true))
+            )
+            let vm = CullingViewModel(bookmarkStore: BookmarkStore(defaults: defaults), imagePipeline: pipeline)
+            vm.viewerMode = .jpegOnly
+            vm.setEditingRoot(editingRoot)
+
+            // Wait for Stage 1 JPEG decode to finish in `.jpegOnly` mode
+            for _ in 0..<80 where vm.isLoadingJPEG {
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            #expect(vm.currentJPEGDecoded != nil)
+            #expect(vm.currentRAWDecoded == nil)
+            #expect(!vm.isLoadingRAW)
+            #expect(vm.rawLoadError == nil) // Proves RAW decode was completely skipped in .jpegOnly!
+
+            // Switching to `.split` immediately triggers RAW decode
+            vm.setViewerMode(.split)
+            for _ in 0..<80 where vm.isLoadingRAW {
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            #expect(vm.currentRAWDecoded != nil || vm.rawLoadError != nil) // RAW decode actually ran!
+
+            // Reverse direction: `.rawOnly` skips JPEG decode when RAW is present, then `.split` loads JPEG!
+            pipeline.clearMemoryCaches()
+            vm.viewerMode = .rawOnly
+            vm.loadImagesForCurrentPair()
+            for _ in 0..<80 where vm.isLoadingRAW {
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            #expect(vm.currentJPEGDecoded == nil)
+            #expect(!vm.isLoadingJPEG)
+            #expect(vm.jpegLoadError == nil)
+
+            vm.setViewerMode(.split)
+            for _ in 0..<80 where vm.isLoadingJPEG {
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            #expect(vm.currentJPEGDecoded != nil)
+
+            // JPEGCompressionService convergence (starting with 0.82 first-probe & autoreleasepool iterations)
+            let largeNoisyJPG = root.appendingPathComponent("large_noisy.JPG")
+            let compressedOut = root.appendingPathComponent("compressed_out.JPG")
+            try await Task.detached(priority: .userInitiated) {
+                try self.writeSyntheticJPEG(
+                    to: largeNoisyJPG,
+                    width: 800,
+                    height: 600,
+                    exifDateTimeOriginal: "2026:10:01 18:45:00",
+                    quality: 0.99,
+                    noisy: true
+                )
+            }.value
+            let compressor = JPEGCompressionService()
+            let origBytes = compressor.fileSizeBytes(at: largeNoisyJPG)
+            let targetCeiling: Int64 = max(80_000, origBytes / 2)
+            #expect(compressor.requiresCompression(at: largeNoisyJPG, maxBytes: targetCeiling))
+
+            let outcome = try await Task.detached(priority: .userInitiated) {
+                try compressor.compressPreservingMetadata(
+                    from: largeNoisyJPG,
+                    to: compressedOut,
+                    maxBytes: targetCeiling
+                )
+            }.value
+            #expect(outcome.wasCompressed)
+            #expect(outcome.outputBytes > 0)
+            #expect(outcome.outputBytes <= targetCeiling)
+
+            // Verify EXIF date survived compression and output decodes cleanly
+            let parsedOut = MetadataParser().parseFile(at: compressedOut)
+            #expect(parsedOut.captureDateDisplay == "2026-10-01 18:45:00")
+            let decodedOut = try RawImageDecoder().decodeJPEG(at: compressedOut, tier: .full)
+            #expect(decodedOut.image.width == 800)
+            #expect(decodedOut.image.height == 600)
+        }
+    }
+
+    @Test func v34ReviewExecutePerFolderRawOnlyCountAccuracyWithCoexistingKeepBoth() async throws {
+        try await withTempDirectory { root in
+            let editingRoot = root.appendingPathComponent("EDITING", isDirectory: true)
+            let finalRoot = root.appendingPathComponent("FINAL", isDirectory: true)
+            let shoot = editingRoot.appendingPathComponent("2026-10-12", isDirectory: true)
+            let jpegs = editingRoot.appendingPathComponent("jpegs/2026-10-12", isDirectory: true)
+
+            for dir in [finalRoot, shoot, jpegs] {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+
+            for i in 1...4 {
+                try Data("raw\(i)".utf8).write(to: shoot.appendingPathComponent("DSCF000\(i).RAF"))
+                try Data("jpg\(i)".utf8).write(to: jpegs.appendingPathComponent("DSCF000\(i).JPG"))
+            }
+
+            let pairs = try FolderScanner().scan(shootFolder: shoot, editingRoot: editingRoot)
+            #expect(pairs.count == 4)
+
+            // Coexisting Keep RAW Only (2), Keep Both (1), and Keep JPEG Final (1)
+            let decisionsMixed: [String: CullFlag] = [
+                pairs[0].id: .keepRAW,
+                pairs[1].id: .keepRAW,
+                pairs[2].id: .keepBoth,
+                pairs[3].id: .keepJPEG
+            ]
+            let engine = BatchExecutionEngine()
+            let mixedPlan = engine.buildPlan(
+                shootFolder: shoot,
+                editingRoot: editingRoot,
+                finalRoot: finalRoot,
+                pairs: pairs,
+                decisions: decisionsMixed
+            )
+
+            #expect(mixedPlan.rawsStayingCount == 3) // 2 keepRAW + 1 keepBoth
+            #expect(mixedPlan.keepBothPairIDs.count == 1)
+            #expect(mixedPlan.jpegsMovingToFinalCount == 1)
+            let mixedSummary = ReviewExecuteSheet.perFolderCountSummary(mixedPlan)
+            #expect(mixedSummary.contains("1 final"))
+            #expect(mixedSummary.contains("1 both"))
+            #expect(mixedSummary.contains("2 raw"))
+
+            // Keep Both ONLY (0 Keep RAW Only): must show "1 both" and NOT show "raw"!
+            let decisionsKeepBothOnly: [String: CullFlag] = [
+                pairs[2].id: .keepBoth
+            ]
+            let keepBothOnlyPlan = engine.buildPlan(
+                shootFolder: shoot,
+                editingRoot: editingRoot,
+                finalRoot: finalRoot,
+                pairs: pairs,
+                decisions: decisionsKeepBothOnly
+            )
+            #expect(keepBothOnlyPlan.rawsStayingCount == 1)
+            #expect(keepBothOnlyPlan.keepBothPairIDs.count == 1)
+            let keepBothSummary = ReviewExecuteSheet.perFolderCountSummary(keepBothOnlyPlan)
+            #expect(keepBothSummary == "1 both")
+        }
+    }
 }

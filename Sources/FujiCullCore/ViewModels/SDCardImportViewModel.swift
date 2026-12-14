@@ -537,10 +537,13 @@ public final class SDCardImportViewModel: ObservableObject {
         }
 
         let debounceNs = rollerDebounceNanoseconds
-        rollerDebounceTask = Task { [weak self] in
+        rollerDebounceTask = Task.detached(priority: .userInitiated) { [weak self] in
             try? await Task.sleep(nanoseconds: debounceNs)
-            guard !Task.isCancelled, let self else { return }
-            self.commitDateSelection(id)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard !Task.isCancelled, let self, self.rollerDateID == id else { return }
+                self.commitDateSelection(id)
+            }
         }
     }
 

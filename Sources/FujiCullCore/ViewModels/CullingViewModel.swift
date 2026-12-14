@@ -911,8 +911,7 @@ public final class CullingViewModel: ObservableObject {
                     let pair = pairsSnapshot[nextIdx]
                     nextIdx += 1
                     group.addTask {
-                        // V3.4-INTEGRATE: use metadataParser.parseBurstProbe(for: pair)
-                        (pair.id, parser.parsePair(pair))
+                        (pair.id, parser.parseBurstProbe(for: pair))
                     }
                 }
 
@@ -2330,12 +2329,14 @@ public final class CullingViewModel: ObservableObject {
         } else {
             return
         }
-        // V3.4-INTEGRATE: pass direction: lastNavigationDirection, includeRAW: viewerMode != .jpegOnly, includeJPEG: viewerMode != .rawOnly
         imagePipeline.updatePrefetchWindow(
             pairs: targetPairs,
             currentIndex: targetIndex,
             lensCorrectionEnabled: lens,
-            proxyMaxPixels: maxPx
+            proxyMaxPixels: maxPx,
+            direction: lastNavigationDirection,
+            includeRAW: viewerMode != .jpegOnly,
+            includeJPEG: viewerMode != .rawOnly
         )
     }
 

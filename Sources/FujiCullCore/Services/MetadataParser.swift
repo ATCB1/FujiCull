@@ -1045,7 +1045,7 @@ public struct MetadataParser: Sendable {
         return String(format: "%+.1f", value)
     }
 
-    private static func parseEXIFDate(_ string: String, subsec: String?) -> (Date?, String) {
+    internal static func parseEXIFDate(_ string: String, subsec: String?) -> (Date?, String) {
         if let parsed = parseEXIFDateValid(string, subsec: subsec) {
             return (parsed.date, parsed.display)
         }

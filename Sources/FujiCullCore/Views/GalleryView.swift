@@ -234,6 +234,7 @@ public struct GalleryView: View {
             isConfirmedKeepBoth: viewModel.isConfirmedKeepBoth(item.pair.id),
             isSelected: viewModel.selectedPairID == item.pair.id,
             thumbnailHeight: CGFloat(thumbnailWidth) * 0.70,
+            cacheGeneration: viewModel.cacheGeneration,
             imagePipeline: viewModel.imagePipeline,
             onSelect: {
                 viewModel.resignTextInputFocus()
@@ -390,6 +391,7 @@ private struct GalleryTileView: View {
     let isConfirmedKeepBoth: Bool
     let isSelected: Bool
     let thumbnailHeight: CGFloat
+    let cacheGeneration: Int
     let imagePipeline: ImageCachePipeline
     let onSelect: () -> Void
     let onOpenInViewer: () -> Void
@@ -533,8 +535,7 @@ private struct GalleryTileView: View {
         .onTapGesture(count: 1) {
             onSelect()
         }
-        // V3.4-INTEGRATE: append viewModel.cacheGeneration to thumbnail task id
-        .task(id: "\(item.pair.thumbnailSourceURL?.path ?? "")-\(requestPixelSize)") {
+        .task(id: "\(item.pair.thumbnailSourceURL?.path ?? "")-\(requestPixelSize)-\(cacheGeneration)") {
             guard let sourceURL = item.pair.thumbnailSourceURL else {
                 thumbnail = nil
                 return
