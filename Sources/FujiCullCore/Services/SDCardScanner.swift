@@ -103,79 +103,99 @@ public struct SDCardScanner: Sendable {
             return []
         }
 
+        let keySet = Set(keys)
         var grouped: [String: PairAccumulator] = [:]
         var discoveredFiles = 0
 
-        for case let url as URL in enumerator {
+        let enumChunkSize = 64
+        var done = false
+        while !done {
             if Task.isCancelled { return [] }
-            let fileName = url.lastPathComponent
-            if fileName.hasPrefix(".") { continue }
-
-            let values = try? url.resourceValues(forKeys: Set(keys))
-            if values?.isHidden == true || values?.isDirectory == true || values?.isRegularFile != true {
-                continue
-            }
-
-            // Strict case-insensitive image allowlist ONLY (never relies on a video blocklist).
-            guard SupportedMediaExtensions.isAllowedImageURL(url) else { continue }
-
-            let ext = url.pathExtension.lowercased()
-            let isRAW = SupportedMediaExtensions.isRAW(ext)
-            let isJPEG = SupportedMediaExtensions.isJPEG(ext)
-            guard isRAW || isJPEG else { continue }
-
-            let baseName = url.deletingPathExtension().lastPathComponent
-            guard !baseName.isEmpty else { continue }
-
-            discoveredFiles += 1
-            if discoveredFiles % 25 == 0 {
-                onScanCountUpdate?(discoveredFiles)
-            }
-
-            let parentKey = url.deletingLastPathComponent().standardizedFileURL.path.lowercased()
-            let groupKey = "\(parentKey)::\(baseName.lowercased())"
-            let size = Int64(values?.fileSize ?? 0)
-            let fallbackDate = values?.creationDate ?? values?.contentModificationDate ?? Date.distantPast
-
-            var acc = grouped[groupKey] ?? PairAccumulator(
-                baseName: baseName,
-                rawURL: nil,
-                jpegURL: nil,
-                rawSize: 0,
-                jpegSize: 0,
-                fallbackDate: fallbackDate
-            )
-
-            if isRAW {
-                if let existing = acc.rawURL {
-                    if SupportedMediaExtensions.rawPriority(for: ext) < SupportedMediaExtensions.rawPriority(for: existing.pathExtension) {
-                        acc.rawURL = url
-                        acc.rawSize = size
-                        acc.baseName = baseName
+            autoreleasepool {
+                var processedInChunk = 0
+                while processedInChunk < enumChunkSize {
+                    guard let nextObj = enumerator.nextObject() else {
+                        done = true
+                        return
                     }
-                } else {
-                    acc.rawURL = url
-                    acc.rawSize = size
-                    acc.baseName = baseName
-                }
-            } else if isJPEG {
-                if let existing = acc.jpegURL {
-                    if SupportedMediaExtensions.jpegPriority(for: ext) < SupportedMediaExtensions.jpegPriority(for: existing.pathExtension) {
-                        acc.jpegURL = url
-                        acc.jpegSize = size
+                    processedInChunk += 1
+                    if Task.isCancelled {
+                        done = true
+                        return
                     }
-                } else {
-                    acc.jpegURL = url
-                    acc.jpegSize = size
+                    guard let url = nextObj as? URL else { continue }
+
+                    let fileName = url.lastPathComponent
+                    if fileName.hasPrefix(".") { continue }
+
+                    let values = try? url.resourceValues(forKeys: keySet)
+                    if values?.isHidden == true || values?.isDirectory == true || values?.isRegularFile != true {
+                        continue
+                    }
+
+                    // Strict case-insensitive image allowlist ONLY (never relies on a video blocklist).
+                    guard SupportedMediaExtensions.isAllowedImageURL(url) else { continue }
+
+                    let ext = url.pathExtension.lowercased()
+                    let isRAW = SupportedMediaExtensions.rawExtensions.contains(ext)
+                    let isJPEG = !isRAW && SupportedMediaExtensions.jpegExtensions.contains(ext)
+                    guard isRAW || isJPEG else { continue }
+
+                    let baseName = url.deletingPathExtension().lastPathComponent
+                    guard !baseName.isEmpty else { continue }
+
+                    discoveredFiles += 1
+                    if discoveredFiles % 25 == 0 {
+                        onScanCountUpdate?(discoveredFiles)
+                    }
+
+                    let parentKey = url.deletingLastPathComponent().standardizedFileURL.path.lowercased()
+                    let groupKey = "\(parentKey)::\(baseName.lowercased())"
+                    let size = Int64(values?.fileSize ?? 0)
+                    let fallbackDate = values?.creationDate ?? values?.contentModificationDate ?? Date.distantPast
+
+                    var acc = grouped[groupKey] ?? PairAccumulator(
+                        baseName: baseName,
+                        rawURL: nil,
+                        jpegURL: nil,
+                        rawSize: 0,
+                        jpegSize: 0,
+                        fallbackDate: fallbackDate
+                    )
+
+                    if isRAW {
+                        if let existing = acc.rawURL {
+                            if SupportedMediaExtensions.rawPriority(for: ext) < SupportedMediaExtensions.rawPriority(for: existing.pathExtension) {
+                                acc.rawURL = url
+                                acc.rawSize = size
+                                acc.baseName = baseName
+                            }
+                        } else {
+                            acc.rawURL = url
+                            acc.rawSize = size
+                            acc.baseName = baseName
+                        }
+                    } else if isJPEG {
+                        if let existing = acc.jpegURL {
+                            if SupportedMediaExtensions.jpegPriority(for: ext) < SupportedMediaExtensions.jpegPriority(for: existing.pathExtension) {
+                                acc.jpegURL = url
+                                acc.jpegSize = size
+                            }
+                        } else {
+                            acc.jpegURL = url
+                            acc.jpegSize = size
+                        }
+                    }
+
+                    if fallbackDate < acc.fallbackDate {
+                        acc.fallbackDate = fallbackDate
+                    }
+                    grouped[groupKey] = acc
                 }
             }
-
-            if fallbackDate < acc.fallbackDate {
-                acc.fallbackDate = fallbackDate
-            }
-            grouped[groupKey] = acc
         }
 
+        if Task.isCancelled { return [] }
         onScanCountUpdate?(discoveredFiles)
         return Array(grouped)
     }
@@ -190,55 +210,69 @@ public struct SDCardScanner: Sendable {
         let parser = self.metadataParser
         return await Task.detached(priority: .userInitiated) { () -> [ImportPhotoItem] in
             let entries = Self.collectPhotoGroups(at: sourceDirectory, onScanCountUpdate: onScanCountUpdate)
+            guard !entries.isEmpty else { return [] }
+
             var items: [ImportPhotoItem] = []
             items.reserveCapacity(entries.count)
 
-            await withTaskGroup(of: ImportPhotoItem?.self) { group in
+            await withTaskGroup(of: [ImportPhotoItem].self) { group in
                 let maxConcurrency = 8
-                var nextIdx = 0
+                let chunkSize = max(1, min(16, (entries.count + maxConcurrency - 1) / maxConcurrency))
+                var nextStart = 0
 
                 func enqueue() {
-                    guard nextIdx < entries.count, !Task.isCancelled else { return }
-                    let (key, acc) = entries[nextIdx]
-                    nextIdx += 1
+                    guard nextStart < entries.count, !Task.isCancelled else { return }
+                    let chunkEnd = min(nextStart + chunkSize, entries.count)
+                    let chunk = Array(entries[nextStart..<chunkEnd])
+                    nextStart = chunkEnd
                     group.addTask {
-                        if Task.isCancelled { return nil }
-                        let probeURL = acc.jpegURL ?? acc.rawURL
-                        var exifDate: Date?
-                        if let probeURL {
-                            exifDate = parser.parseFile(at: probeURL).captureDate
+                        if Task.isCancelled { return [] }
+                        return autoreleasepool {
+                            var chunkItems: [ImportPhotoItem] = []
+                            chunkItems.reserveCapacity(chunk.count)
+                            for (key, acc) in chunk {
+                                if Task.isCancelled { return [] }
+                                let probeURL = acc.jpegURL ?? acc.rawURL
+                                var exifDate: Date?
+                                if let probeURL {
+                                    exifDate = parser.parseCaptureDateFast(at: probeURL)
+                                }
+                                if exifDate == nil, let rawURL = acc.rawURL, rawURL != probeURL {
+                                    exifDate = parser.parseCaptureDateFast(at: rawURL)
+                                }
+                                chunkItems.append(
+                                    ImportPhotoItem(
+                                        id: key,
+                                        baseName: acc.baseName,
+                                        rawURL: acc.rawURL,
+                                        jpegURL: acc.jpegURL,
+                                        captureDate: exifDate ?? acc.fallbackDate,
+                                        hasEXIFDate: exifDate != nil,
+                                        totalSizeBytes: acc.rawSize + acc.jpegSize
+                                    )
+                                )
+                            }
+                            return chunkItems
                         }
-                        if exifDate == nil, let rawURL = acc.rawURL, rawURL != probeURL {
-                            exifDate = parser.parseFile(at: rawURL).captureDate
-                        }
-                        return ImportPhotoItem(
-                            id: key,
-                            baseName: acc.baseName,
-                            rawURL: acc.rawURL,
-                            jpegURL: acc.jpegURL,
-                            captureDate: exifDate ?? acc.fallbackDate,
-                            hasEXIFDate: exifDate != nil,
-                            totalSizeBytes: acc.rawSize + acc.jpegSize
-                        )
                     }
                 }
 
-                for _ in 0..<min(maxConcurrency, entries.count) {
+                for _ in 0..<maxConcurrency {
                     enqueue()
                 }
 
-                while let item = await group.next() {
+                while let batch = await group.next() {
                     if Task.isCancelled {
                         group.cancelAll()
                         break
                     }
-                    if let item { items.append(item) }
+                    items.append(contentsOf: batch)
                     enqueue()
                 }
             }
 
             // Chronological ascending sort (tie-broken deterministically by filename and key)
-            return items.sorted { lhs, rhs in
+            items.sort { lhs, rhs in
                 if lhs.captureDate != rhs.captureDate {
                     return lhs.captureDate < rhs.captureDate
                 }
@@ -248,6 +282,7 @@ public struct SDCardScanner: Sendable {
                 }
                 return lhs.id < rhs.id
             }
+            return items
         }.value
     }
 }

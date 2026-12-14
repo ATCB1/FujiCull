@@ -851,8 +851,7 @@ public struct ShootFolderManagementService: Sendable {
     }
 
     private func extractCaptureDate(for url: URL) -> Date {
-        let meta = metadataParser.parseFile(at: url)
-        if let capture = meta.captureDate {
+        if let capture = autoreleasepool(invoking: { metadataParser.parseCaptureDateFast(at: url) }) {
             return capture
         }
         let vals = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
