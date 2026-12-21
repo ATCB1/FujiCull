@@ -345,10 +345,11 @@ public struct ViewerCanvasView: View {
 
                 if (rawDecoded == nil && isLoadingRAW) || (jpegDecoded == nil && isLoadingJPEG) {
                     loadingOverlay(label: rawDecoded == nil ? "Decoding RAW…" : "Loading JPEG…")
+                } else if let jpegError, jpegDecoded == nil, rawDecoded != nil {
+                    // A side with no picture at all matters more than a RAW showing its embedded preview.
+                    fallbackPreviewBanner(message: jpegError, onRetry: onRetryJPEGDecode)
                 } else if let rawError, rawDecoded == nil || rawDecoded?.isFallbackEmbeddedPreview == true {
                     fallbackPreviewBanner(message: rawError, onRetry: onRetryRAWDecode)
-                } else if let jpegError, jpegDecoded == nil {
-                    fallbackPreviewBanner(message: jpegError, onRetry: onRetryJPEGDecode)
                 }
 
                 if splitOrientation == .horizontal {

@@ -120,6 +120,7 @@ public struct SettingsSheet: View {
                         ),
                         in: 0.0...1.0
                     )
+                    .accessibilityLabel("Viewer background brightness")
                     .controlSize(.small)
                 }
             }
@@ -290,6 +291,7 @@ public struct SettingsSheet: View {
                         in: 0.3...5.0,
                         step: 0.1
                     )
+                    .accessibilityLabel("Burst gap in seconds")
                     .controlSize(.small)
                     Text("Consecutive shots without Fujifilm sequence tags captured within this interval are grouped as one burst.")
                         .font(.system(size: 10.5))
@@ -316,6 +318,7 @@ public struct SettingsSheet: View {
                         in: 2.0...8.0,
                         step: 0.5
                     )
+                    .accessibilityLabel("Largest misc export in megabytes")
                     .controlSize(.small)
                     Text("Target size ceiling for Keep JPEG Misc (5) and Keep RAW Misc (6). JPEGs already below this size move untouched with zero recompression.")
                         .font(.system(size: 10.5))
@@ -483,7 +486,7 @@ public struct SettingsSheet: View {
                             .truncationMode(.middle)
                     }
                     Spacer()
-                    Button(justCleared ? "Cleared" : "Clear Cache") {
+                    Button(justCleared && cacheStats.fileCount == 0 ? "Cleared" : "Clear Cache") {
                         viewModel.clearPreviewDiskCache()
                         cacheStats = PreviewDiskCacheStats(fileCount: 0, totalBytes: 0)
                         hasLoadedCacheStats = true

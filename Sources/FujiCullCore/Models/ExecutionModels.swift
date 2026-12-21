@@ -15,6 +15,8 @@ public struct PlannedFileOperation: Identifiable, Hashable, Sendable {
     public let flag: CullFlag
     public let sourceURL: URL
     public let kind: PlannedOperationKind
+    /// The other half of the shot, which must still be on disk before `sourceURL` may be trashed.
+    public let requiredSurvivor: URL?
 
     public init(
         id: UUID = UUID(),
@@ -22,7 +24,8 @@ public struct PlannedFileOperation: Identifiable, Hashable, Sendable {
         pairBaseName: String,
         flag: CullFlag,
         sourceURL: URL,
-        kind: PlannedOperationKind
+        kind: PlannedOperationKind,
+        requiredSurvivor: URL? = nil
     ) {
         self.id = id
         self.pairID = pairID
@@ -30,6 +33,7 @@ public struct PlannedFileOperation: Identifiable, Hashable, Sendable {
         self.flag = flag
         self.sourceURL = sourceURL
         self.kind = kind
+        self.requiredSurvivor = requiredSurvivor
     }
 
     public var destinationURL: URL? {
@@ -124,6 +128,8 @@ public struct ExecutionPlan: Sendable {
     public let jpegsMovingToLocalJPEGCount: Int
     /// Count of `Keep Both` pairs whose JPEGs are already inside `EDITING/jpegs/<relativePath>/` (no file move required).
     public let jpegsAlreadyMirroredKeepBothCount: Int
+    /// Every pair this plan acts on, including those that need no file operation.
+    public let stagedPairIDs: Set<String>
     /// Pair IDs staged as `Keep Both` that will be persisted as confirmed in `.cull_state.json`.
     public let keepBothPairIDs: Set<String>
     public let rawsStayingCount: Int
@@ -164,6 +170,7 @@ public struct ExecutionPlan: Sendable {
         rawsConvertingToMiscCount: Int,
         jpegsMovingToLocalJPEGCount: Int,
         jpegsAlreadyMirroredKeepBothCount: Int = 0,
+        stagedPairIDs: Set<String> = [],
         keepBothPairIDs: Set<String> = [],
         rawsStayingCount: Int,
         rawsMovingToTrashCount: Int,
@@ -184,6 +191,7 @@ public struct ExecutionPlan: Sendable {
         self.rawsConvertingToMiscCount = rawsConvertingToMiscCount
         self.jpegsMovingToLocalJPEGCount = jpegsMovingToLocalJPEGCount
         self.jpegsAlreadyMirroredKeepBothCount = jpegsAlreadyMirroredKeepBothCount
+        self.stagedPairIDs = stagedPairIDs
         self.keepBothPairIDs = keepBothPairIDs
         self.rawsStayingCount = rawsStayingCount
         self.rawsMovingToTrashCount = rawsMovingToTrashCount
@@ -244,6 +252,8 @@ public struct BatchExecutionResult: Sendable {
     public let deletedEmptyShootFolder: Bool
     /// Optional human-readable notice about post-execution folder cleanup or renaming.
     public let folderPostActionNote: String?
+    /// Everything this run did to disk, for Undo. `nil` when nothing was attempted.
+    public let journal: ExecutionJournal.Folder?
 
     public var allSucceeded: Bool {
         failures.isEmpty && skippedCount == 0
@@ -264,7 +274,8 @@ public struct BatchExecutionResult: Sendable {
         stateFileRemoved: Bool,
         renamedShootFolderURL: URL? = nil,
         deletedEmptyShootFolder: Bool = false,
-        folderPostActionNote: String? = nil
+        folderPostActionNote: String? = nil,
+        journal: ExecutionJournal.Folder? = nil
     ) {
         self.movedToFinalCount = movedToFinalCount
         self.exportedToMiscCount = exportedToMiscCount
@@ -281,6 +292,7 @@ public struct BatchExecutionResult: Sendable {
         self.renamedShootFolderURL = renamedShootFolderURL
         self.deletedEmptyShootFolder = deletedEmptyShootFolder
         self.folderPostActionNote = folderPostActionNote
+        self.journal = journal
     }
 }
 
@@ -330,9 +342,12 @@ public struct FolderExecutionOutcome: Identifiable, Sendable {
 
 public struct MultiFolderBatchExecutionResult: Sendable {
     public let folderOutcomes: [FolderExecutionOutcome]
+    /// Per-folder records in the order the folders were processed.
+    public let journal: ExecutionJournal
 
-    public init(folderOutcomes: [FolderExecutionOutcome]) {
+    public init(folderOutcomes: [FolderExecutionOutcome], journal: ExecutionJournal = ExecutionJournal()) {
         self.folderOutcomes = folderOutcomes
+        self.journal = journal
     }
 
     public var movedToFinalCount: Int { folderOutcomes.reduce(0) { $0 + $1.result.movedToFinalCount } }

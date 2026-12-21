@@ -8,7 +8,9 @@ import Foundation
 /// - For `Keep JPEG Final` and `Keep JPEG Misc`, exports/moves the JPEG BEFORE trashing the RAW
 ///   so a destination or compression failure never causes unintended RAW loss.
 /// - For `Keep JPEG Misc` files `> 4.0 MB`, verifies the compressed file exists before trashing the source JPEG.
-/// - Removes `.cull_state.json` ONLY when all staged operations succeed without errors or skips.
+/// - For `Keep RAW Only`, checks the RAW is still on disk before trashing its JPEG.
+/// - Trashes an emptied shoot folder only when nothing of value is left at any depth inside it.
+/// - Clears flags only for shots it actually finished, and records every step so the run can be undone.
 public struct BatchExecutionEngine: Sendable {
     /// Dedicated background file-operations queue isolated from Swift's cooperative pool and RAW decode workers
     /// so Review & Execute never freezes or contends with image decoding.
@@ -83,7 +85,7 @@ public struct BatchExecutionEngine: Sendable {
             mirroredMiscDir = nil
         }
 
-        var stagedPairCount = 0
+        var stagedPairIDs: Set<String> = []
         var jpegsToFinal = 0
         var jpegsToMiscUntouched = 0
         var jpegsToMiscCompressed = 0
@@ -102,7 +104,7 @@ public struct BatchExecutionEngine: Sendable {
             guard let flag = decisions[pair.id], flag.isValid(for: pair) else {
                 continue
             }
-            stagedPairCount += 1
+            stagedPairIDs.insert(pair.id)
 
             switch flag {
             case .keepRAW:
@@ -117,7 +119,8 @@ public struct BatchExecutionEngine: Sendable {
                             pairBaseName: pair.baseName,
                             flag: flag,
                             sourceURL: jpegURL,
-                            kind: .moveToTrash(role: .jpeg)
+                            kind: .moveToTrash(role: .jpeg),
+                            requiredSurvivor: pair.rawURL
                         )
                     )
                 }
@@ -333,13 +336,14 @@ public struct BatchExecutionEngine: Sendable {
             finalDestinationDirectory: mirroredFinalDir,
             miscDestinationDirectory: mirroredMiscDir,
             localJPEGDirectory: targetKeepBothJPEGDir,
-            stagedPairCount: stagedPairCount,
+            stagedPairCount: stagedPairIDs.count,
             jpegsMovingToFinalCount: jpegsToFinal,
             jpegsMovingToMiscUntouchedCount: jpegsToMiscUntouched,
             jpegsCompressingToMiscCount: jpegsToMiscCompressed,
             rawsConvertingToMiscCount: rawsToMiscConverted,
             jpegsMovingToLocalJPEGCount: jpegsToLocal,
             jpegsAlreadyMirroredKeepBothCount: jpegsAlreadyMirroredKeepBoth,
+            stagedPairIDs: stagedPairIDs,
             keepBothPairIDs: keepBothPairIDs,
             rawsStayingCount: rawsStaying,
             rawsMovingToTrashCount: rawsToTrash,
@@ -368,6 +372,8 @@ public struct BatchExecutionEngine: Sendable {
         let compressor = self.jpegCompressor
         let decoder = self.rawDecoder
         let miscMaxBytes = Int64(round(miscMaxFileSizeMB * 1024.0 * 1024.0))
+        let activity = FileOperationActivity.shared.begin("Moving culled photos")
+        defer { activity.end() }
 
         return await withCheckedContinuation { continuation in
             Self.fileOperationsQueue.async {
@@ -429,14 +435,37 @@ public struct BatchExecutionEngine: Sendable {
             var incompletePairIDs: Set<String> = []
             var failedOrSkippedExportPairs: Set<String> = []
 
-            var createdDirectories: Set<URL> = []
+            var journal = ExecutionJournal.Folder(shootFolder: plan.shootFolder)
+            for pairID in plan.stagedPairIDs {
+                let key = PhotoPair.extractLocalKey(from: pairID).lowercased()
+                journal.executedKeys.insert(key)
+                if let flag = decisions[pairID] { journal.decisions[key] = flag }
+                if existingConfirmedKeepBoth.contains(pairID) { journal.confirmedKeepBoth.insert(key) }
+            }
 
             func ensureDirectory(_ dir: URL) throws {
-                guard !createdDirectories.contains(dir) else { return }
-                if !fm.fileExists(atPath: dir.path) {
-                    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                var missing: [URL] = []
+                var current = dir
+                while !fm.fileExists(atPath: current.path), current.path != "/" {
+                    missing.append(current)
+                    current = current.deletingLastPathComponent()
                 }
-                createdDirectories.insert(dir)
+                guard !missing.isEmpty else { return }
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                journal.steps.append(contentsOf: missing.reversed().map { .createdDirectory($0) })
+            }
+
+            func moveFile(_ source: URL, to destination: URL) throws {
+                try fm.moveItem(at: source, to: destination)
+                journal.steps.append(.moved(from: source, to: destination))
+            }
+
+            func trash(_ url: URL) throws {
+                var resultingURL: NSURL?
+                try fm.trashItem(at: url, resultingItemURL: &resultingURL)
+                if let inTrash = resultingURL as URL? {
+                    journal.steps.append(.trashed(original: url, inTrash: inTrash))
+                }
             }
 
             func resolveTargetURL(
@@ -514,6 +543,19 @@ public struct BatchExecutionEngine: Sendable {
                     continue
                 }
 
+                if let survivor = op.requiredSurvivor, !fm.fileExists(atPath: survivor.path) {
+                    failures.append(
+                        OperationFailure(
+                            pairID: op.pairID,
+                            fileName: op.sourceURL.lastPathComponent,
+                            message: "Kept, because \(survivor.lastPathComponent) is no longer on disk and this is the only copy left."
+                        )
+                    )
+                    incompletePairIDs.insert(op.pairID)
+                    completedOps += 1
+                    continue
+                }
+
                 switch op.kind {
                 case .moveToFinal(let destDir), .moveToLocalJPEG(let destDir):
                     let isFinalMove: Bool
@@ -530,7 +572,7 @@ public struct BatchExecutionEngine: Sendable {
                             continue
                         }
 
-                        try fm.moveItem(at: op.sourceURL, to: targetURL)
+                        try moveFile(op.sourceURL, to: targetURL)
                         if isFinalMove {
                             movedToFinal += 1
                         } else {
@@ -568,13 +610,13 @@ public struct BatchExecutionEngine: Sendable {
                                 to: targetURL,
                                 maxBytes: miscMaxBytes
                             )
-                            var resultingTrashURL: NSURL?
-                            try fm.trashItem(at: op.sourceURL, resultingItemURL: &resultingTrashURL)
+                            journal.steps.append(.created(targetURL))
+                            try trash(op.sourceURL)
                             exportedToMisc += 1
                             compressedToMisc += 1
                             movedToTrash += 1
                         } else {
-                            try fm.moveItem(at: op.sourceURL, to: targetURL)
+                            try moveFile(op.sourceURL, to: targetURL)
                             exportedToMisc += 1
                         }
                     } catch {
@@ -609,6 +651,7 @@ public struct BatchExecutionEngine: Sendable {
                             maxBytes: miscMaxBytes,
                             decoder: decoder
                         )
+                        journal.steps.append(.created(targetURL))
                         exportedToMisc += 1
                         convertedRAWToMisc += 1
                     } catch {
@@ -623,11 +666,12 @@ public struct BatchExecutionEngine: Sendable {
                         failedOrSkippedExportPairs.insert(op.pairID)
                     }
 
-                case .moveToTrash:
+                case .moveToTrash(let role):
                     do {
-                        var resultingURL: NSURL?
-                        try fm.trashItem(at: op.sourceURL, resultingItemURL: &resultingURL)
+                        let sidecars = role == .raw ? RAWSidecars.urls(forRAW: op.sourceURL, fm: fm) : []
+                        try trash(op.sourceURL)
                         movedToTrash += 1
+                        for sidecar in sidecars { try trash(sidecar) }
                     } catch {
                         failures.append(
                             OperationFailure(
@@ -655,7 +699,8 @@ public struct BatchExecutionEngine: Sendable {
             // - Keep previously confirmed pairs unless they were successfully acted on by another flag in this batch.
             // - Add newly executed `Keep Both` pairs that had zero errors/skips.
             var updatedConfirmedKeepBoth = existingConfirmedKeepBoth
-            for (pairID, flag) in decisions where !incompletePairIDs.contains(pairID) {
+            let finishedPairIDs = plan.stagedPairIDs.subtracting(incompletePairIDs)
+            for (pairID, flag) in decisions where finishedPairIDs.contains(pairID) {
                 if flag == .keepBoth {
                     updatedConfirmedKeepBoth.insert(pairID)
                 } else {
@@ -707,19 +752,22 @@ public struct BatchExecutionEngine: Sendable {
             }()
 
             if failures.isEmpty && skippedCount == 0 && !isEditingRootItself {
-                let remainingPairs = (try? FolderScanner().scan(shootFolder: plan.shootFolder, editingRoot: editingRoot)) ?? []
+                // `nil` means the folder could not be read, which must never be mistaken for empty.
+                let remainingPairs = try? FolderScanner().scan(shootFolder: plan.shootFolder, editingRoot: editingRoot)
                 let legacyLocalJPEGDir = PathMirrorService.localJPEGDirectory(for: plan.shootFolder)
                 let remainingInLegacyJPEG: [PhotoPair] = {
                     guard fm.fileExists(atPath: legacyLocalJPEGDir.path) else { return [] }
                     return (try? FolderScanner().scan(shootFolder: legacyLocalJPEGDir)) ?? []
                 }()
-                let hasRemainingImages = !remainingPairs.isEmpty || !remainingInLegacyJPEG.isEmpty
+                let hasRemainingImages = remainingPairs?.isEmpty != true || !remainingInLegacyJPEG.isEmpty
 
-                if !hasRemainingImages && deleteEmptyEditingFolder {
+                if !hasRemainingImages && deleteEmptyEditingFolder
+                    && !FolderContents.holdsNothingOfValue(plan.shootFolder, fm: fm) {
+                    folderPostNote = "Kept \"\(plan.shootFolder.lastPathComponent)\": no photos left at its top level, but it still contains other files or folders."
+                } else if !hasRemainingImages && deleteEmptyEditingFolder {
                     persistence.removeStateFile(in: plan.shootFolder)
                     do {
-                        var trashedURL: NSURL?
-                        try fm.trashItem(at: plan.shootFolder, resultingItemURL: &trashedURL)
+                        try trash(plan.shootFolder)
                         deletedEmptyFolder = true
                         folderPostNote = "No images left — moved empty folder \"\(plan.shootFolder.lastPathComponent)\" to macOS Trash."
                     } catch {
@@ -743,6 +791,7 @@ public struct BatchExecutionEngine: Sendable {
                         }
                         do {
                             try fm.moveItem(at: plan.shootFolder, to: targetFolderURL)
+                            journal.steps.append(.renamedFolder(from: plan.shootFolder, to: targetFolderURL))
                             renamedFolderURL = targetFolderURL
                             folderPostNote = "Folder updated to \"\(nextName)\" after completing culling pass."
 
@@ -759,7 +808,9 @@ public struct BatchExecutionEngine: Sendable {
                                 if !fm.fileExists(atPath: newParent.path) {
                                     try? fm.createDirectory(at: newParent, withIntermediateDirectories: true)
                                 }
-                                try? fm.moveItem(at: oldMirrored, to: newMirrored)
+                                if (try? fm.moveItem(at: oldMirrored, to: newMirrored)) != nil {
+                                    journal.steps.append(.renamedFolder(from: oldMirrored, to: newMirrored))
+                                }
                             }
                         } catch {
                             folderPostNote = "Could not rename folder to \"\(nextName)\": \(error.localizedDescription)"
@@ -774,9 +825,8 @@ public struct BatchExecutionEngine: Sendable {
                 stateRemoved = true
             } else {
                 let targetStateFolder = renamedFolderURL ?? plan.shootFolder
-                let remainingDecisions: [String: CullFlag] = (failures.isEmpty && skippedCount == 0)
-                    ? [:]
-                    : decisions.filter { incompletePairIDs.contains($0.key) }
+                // Shots outside this plan (for example, hidden by the JPEGs filter) keep their flags.
+                let remainingDecisions = decisions.filter { !finishedPairIDs.contains($0.key) }
 
                 if remainingDecisions.isEmpty && updatedConfirmedKeepBoth.isEmpty {
                     persistence.removeStateFile(in: targetStateFolder)
@@ -806,7 +856,8 @@ public struct BatchExecutionEngine: Sendable {
                 stateFileRemoved: stateRemoved,
                         renamedShootFolderURL: renamedFolderURL,
                         deletedEmptyShootFolder: deletedEmptyFolder,
-                        folderPostActionNote: folderPostNote
+                        folderPostActionNote: folderPostNote,
+                        journal: journal
                     )
                 }
                 continuation.resume(returning: result)
@@ -907,9 +958,19 @@ public struct BatchExecutionEngine: Sendable {
     ) async -> MultiFolderBatchExecutionResult {
         let totalOps = max(1, plan.operations.count)
         var completedOffset = 0
-        var outcomes: [FolderExecutionOutcome] = []
+        var outcomes: [(position: Int, outcome: FolderExecutionOutcome)] = []
+        var journal = ExecutionJournal()
+        let activity = FileOperationActivity.shared.begin("Moving culled photos")
+        defer { activity.end() }
 
-        for folderPlan in plan.folderPlans {
+        // Deepest folders first: finishing a parent can rename it, which would invalidate its nested shoots' paths.
+        let executionOrder = plan.folderPlans.enumerated().sorted { lhs, rhs in
+            let lhsDepth = lhs.element.shootFolder.pathComponents.count
+            let rhsDepth = rhs.element.shootFolder.pathComponents.count
+            return lhsDepth != rhsDepth ? lhsDepth > rhsDepth : lhs.offset < rhs.offset
+        }
+
+        for (position, folderPlan) in executionOrder {
             let canonicalFolder = PathMirrorService.canonicalDirectoryURL(folderPlan.shootFolder)
             let folderPairIDs = Set(
                 allPairs
@@ -949,16 +1010,23 @@ public struct BatchExecutionEngine: Sendable {
             }
 
             completedOffset += folderOpCount
-            outcomes.append(
+            outcomes.append((
+                position,
                 FolderExecutionOutcome(
                     relativePath: folderPlan.relativePath,
                     shootFolder: folderPlan.shootFolder,
                     result: folderResult
                 )
-            )
+            ))
+            if let folderJournal = folderResult.journal {
+                journal.folders.append(folderJournal)
+            }
         }
 
         onProgress(ExecutionProgress(completed: totalOps, total: totalOps, currentFileName: "Done"))
-        return MultiFolderBatchExecutionResult(folderOutcomes: outcomes)
+        return MultiFolderBatchExecutionResult(
+            folderOutcomes: outcomes.sorted { $0.position < $1.position }.map(\.outcome),
+            journal: journal
+        )
     }
 }

@@ -132,12 +132,23 @@ public final class SDCardImportViewModel: ObservableObject {
     // MARK: - Step 3: Execution State
     @Published public var copyProgress: ImportCopyProgress?
     @Published public var importResult: ImportExecutionResult?
+    /// True between asking the import to stop and it finishing the shot it is on.
+    @Published public private(set) var isStoppingImport: Bool = false
+    /// How much more free space the selected photos need, if they may not fit.
+    @Published public private(set) var spaceShortfallBytes: Int64?
+    @Published public private(set) var isEjecting: Bool = false
+    @Published public private(set) var ejectMessage: String?
+
+    /// Shots on this card that FujiCull has already imported at some point.
+    @Published public private(set) var previouslyImportedIDs: Set<String> = []
 
     @Published public var editingRoot: URL?
     @Published public var finalRoot: URL?
     public let imagePipeline: ImageCachePipeline
     private let scanner: SDCardScanner
     private let importEngine: SDCardImportEngine
+    private let historyStore: ImportHistoryStore
+    private var importCancellation = CancellationFlag()
     private let onDayCutoffChanged: (Int) -> Void
     private let onScrollSpanChanged: (Int) -> Void
     private let onThumbnailWidthChanged: (Double) -> Void
@@ -184,6 +195,7 @@ public final class SDCardImportViewModel: ObservableObject {
         imagePipeline: ImageCachePipeline,
         scanner: SDCardScanner = SDCardScanner(),
         importEngine: SDCardImportEngine = SDCardImportEngine(),
+        historyStore: ImportHistoryStore = ImportHistoryStore(),
         onDayCutoffChanged: @escaping (Int) -> Void,
         onScrollSpanChanged: @escaping (Int) -> Void = { _ in },
         onThumbnailWidthChanged: @escaping (Double) -> Void = { _ in }
@@ -198,6 +210,7 @@ public final class SDCardImportViewModel: ObservableObject {
         self.imagePipeline = imagePipeline
         self.scanner = scanner
         self.importEngine = importEngine
+        self.historyStore = historyStore
         self.onDayCutoffChanged = onDayCutoffChanged
         self.onScrollSpanChanged = onScrollSpanChanged
         self.onThumbnailWidthChanged = onThumbnailWidthChanged
@@ -209,6 +222,72 @@ public final class SDCardImportViewModel: ObservableObject {
 
     public func refreshDetectedCards() {
         detectedCards = scanner.detectRemovableDCIMVolumes()
+    }
+
+    /// Keeps up with cards being plugged in or pulled out, and opens the card straight away when there is only one.
+    public func handleVolumesChanged() {
+        refreshDetectedCards()
+        if ejectableCard != nil { ejectMessage = nil }
+        guard step == .selectPhotos || step == .organizeGroups else { return }
+
+        if let selectedSourceURL, !FileManager.default.fileExists(atPath: selectedSourceURL.path) {
+            closeSource()
+        }
+        if selectedSourceURL == nil, detectedCards.count == 1 {
+            selectSDCard(detectedCards[0])
+        }
+    }
+
+    /// A finished import is over once its window closes, so the next visit starts with a fresh look at the card.
+    public func handleWindowClosed() {
+        if step == .summary { closeSource() }
+    }
+
+    private func closeSource() {
+        cancelScan()
+        imagePipeline.cancelAllThumbnailLoads()
+        selectedSourceURL = nil
+        selectedSourceName = nil
+        previouslyImportedIDs = []
+        withBatchCacheUpdate {
+            allScannedItems = []
+            selectedItemIDs = []
+            rollerDateID = nil
+            committedDateID = nil
+        }
+        rebuildAllFromScannedItems()
+        importResult = nil
+        ejectMessage = nil
+        step = .selectPhotos
+    }
+
+    /// The card the current photos came from, if it is one that can be ejected.
+    public var ejectableCard: DetectedSDCard? {
+        guard let card = detectedCards.first(where: { $0.dcimURL == selectedSourceURL }),
+              let volume = try? card.volumeURL.resourceValues(forKeys: [.volumeIsEjectableKey, .volumeIsRemovableKey]),
+              volume.volumeIsEjectable == true || volume.volumeIsRemovable == true else { return nil }
+        return card
+    }
+
+    public func ejectCard() {
+        guard let card = ejectableCard, !isEjecting else { return }
+        isEjecting = true
+        ejectMessage = nil
+        imagePipeline.cancelAllThumbnailLoads()
+        Task { [weak self] in
+            let failure = await Task.detached { () -> String? in
+                do {
+                    try NSWorkspace.shared.unmountAndEjectDevice(at: card.volumeURL)
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
+            }.value
+            guard let self else { return }
+            self.isEjecting = false
+            self.ejectMessage = failure ?? "\"\(card.name)\" can be removed now."
+            self.refreshDetectedCards()
+        }
     }
 
     /// Invoked on `⌘R` when the Importer window is key: refreshes mounted SD cards and rescans active source.
@@ -252,21 +331,26 @@ public final class SDCardImportViewModel: ObservableObject {
             committedDateID = nil
         }
         rebuildAllFromScannedItems()
+        previouslyImportedIDs = []
         step = .selectPhotos
         importResult = nil
+        ejectMessage = nil
         copyProgress = nil
 
         let scannerRef = scanner
+        let history = historyStore
         scanTask = Task { [weak self] in
             let scanned = await scannerRef.scanSource(at: url) { [weak self] count in
                 Task { @MainActor [weak self] in
                     self?.scannedRawFileCount = count
                 }
             }
+            let alreadyImported = await Task.detached { history.previouslyImportedIDs(among: scanned) }.value
             guard !Task.isCancelled, let self else { return }
+            self.previouslyImportedIDs = alreadyImported
             self.withBatchCacheUpdate {
                 self.allScannedItems = scanned
-                self.selectedItemIDs = Set(scanned.map(\.id))
+                self.selectedItemIDs = Set(scanned.map(\.id)).subtracting(alreadyImported)
                 if let first = scanned.first, let last = scanned.last {
                     self.customRangeStart = first.captureDate
                     self.customRangeEnd = last.captureDate
@@ -629,6 +713,11 @@ public final class SDCardImportViewModel: ObservableObject {
         selectedItemIDs = Set(cachedFilteredStep1Items.map(\.id))
     }
 
+    /// Selects every shot that has not been imported before, across all dates.
+    public func selectOnlyNew() {
+        selectedItemIDs = Set(allScannedItems.map(\.id)).subtracting(previouslyImportedIDs)
+    }
+
     /// Clears every selected photo across ALL dates in the current import session regardless of active filter.
     public func clearAllSelected() {
         selectedItemIDs = []
@@ -668,6 +757,9 @@ public final class SDCardImportViewModel: ObservableObject {
     public func proceedToGrouping() {
         guard !selectedItemIDs.isEmpty else { return }
         rebuildDefaultGroupsFromSelection()
+        spaceShortfallBytes = editingRoot.flatMap {
+            SDCardImportEngine.spaceShortfall(forImporting: selectedTotalBytes, from: selectedSourceURL, into: $0)
+        }
         step = .organizeGroups
     }
 
@@ -847,8 +939,12 @@ public final class SDCardImportViewModel: ObservableObject {
             currentDestinationFolderName: groups[0].computedFolderName
         )
         importResult = nil
+        isStoppingImport = false
+        let cancellation = CancellationFlag()
+        importCancellation = cancellation
 
         let engine = importEngine
+        let history = historyStore
         let suffixFlag = appendSuffixOnDifferentConflict
         let mode = renameMode
         let pad = zeroPadNumbers
@@ -862,15 +958,27 @@ public final class SDCardImportViewModel: ObservableObject {
                 renameMode: mode,
                 zeroPadNumbers: pad,
                 appendSuffixOnDifferentConflict: suffixFlag,
-                overlapResolutions: resolutions
+                overlapResolutions: resolutions,
+                cancellation: cancellation
             ) { [weak self] progress in
                 Task { @MainActor [weak self] in
                     self?.copyProgress = progress
                 }
             }
+            let imported = groups.flatMap(\.items).filter { result.completedItemIDs.contains($0.id) }
+            await Task.detached { history.record(imported) }.value
             guard let self else { return }
+            self.isStoppingImport = false
             self.importResult = result
             self.step = .summary
+            self.refreshDetectedCards()
         }
+    }
+
+    /// Stops after the shot being copied, so no RAW is left without its JPEG. Photos already copied are kept.
+    public func stopImport() {
+        guard step == .importing else { return }
+        isStoppingImport = true
+        importCancellation.cancel()
     }
 }

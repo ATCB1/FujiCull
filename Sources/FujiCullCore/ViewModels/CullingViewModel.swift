@@ -155,6 +155,11 @@ public final class CullingViewModel: ObservableObject {
     @Published public var executionProgress: ExecutionProgress?
     @Published public var executionResult: BatchExecutionResult?
     @Published public var multiExecutionResult: MultiFolderBatchExecutionResult?
+    /// The most recent run, kept across launches so it can still be undone later.
+    @Published public private(set) var lastExecutionJournal: ExecutionJournal?
+    @Published public private(set) var isUndoingExecution: Bool = false
+    @Published public private(set) var executionUndoResult: ExecutionUndoResult?
+    @Published public var showUndoExecutionSheet: Bool = false
 
     // MARK: - Sheets & Popovers
     @Published public var showFolderSetupSheet: Bool = false
@@ -197,6 +202,7 @@ public final class CullingViewModel: ObservableObject {
     public let burstDetector: BurstDetector
     public let statePersistence: CullStatePersistence
     public let executionEngine: BatchExecutionEngine
+    private let journalStore: ExecutionJournalStore
     public let folderManagementService: ShootFolderManagementService
     public let libraryViewModel: FinalLibraryViewModel
 
@@ -233,6 +239,7 @@ public final class CullingViewModel: ObservableObject {
         burstDetector: BurstDetector = BurstDetector(),
         statePersistence: CullStatePersistence = CullStatePersistence(),
         executionEngine: BatchExecutionEngine = BatchExecutionEngine(),
+        journalStore: ExecutionJournalStore = ExecutionJournalStore(),
         folderManagementService: ShootFolderManagementService = ShootFolderManagementService()
     ) {
         self.bookmarkStore = bookmarkStore
@@ -242,6 +249,8 @@ public final class CullingViewModel: ObservableObject {
         self.burstDetector = burstDetector
         self.statePersistence = statePersistence
         self.executionEngine = executionEngine
+        self.journalStore = journalStore
+        self.lastExecutionJournal = journalStore.load()
         self.folderManagementService = folderManagementService
         self.libraryViewModel = FinalLibraryViewModel(
             imagePipeline: imagePipeline,
@@ -2115,6 +2124,7 @@ public final class CullingViewModel: ObservableObject {
         executionProgress = nil
         executionResult = nil
         multiExecutionResult = nil
+        executionUndoResult = nil
         isExecutingBatch = false
         showReviewSheet = true
     }
@@ -2175,6 +2185,10 @@ public final class CullingViewModel: ObservableObject {
             self.isExecutingBatch = false
             self.multiExecutionResult = result
             self.executionResult = result.folderOutcomes.first?.result
+            if !result.journal.isEmpty {
+                self.lastExecutionJournal = result.journal
+                self.journalStore.save(result.journal)
+            }
 
             // Remap any selected folder paths that were renamed with a pass counter suffix (`1P` -> `2P`)
             // and drop any folders deleted because they became empty.
@@ -2205,6 +2219,55 @@ public final class CullingViewModel: ObservableObject {
                 self.libraryViewModel.refresh(finalRoot: finalRoot)
             }
         }
+    }
+
+    public var canUndoExecution: Bool {
+        lastExecutionJournal != nil && !isUndoingExecution && !isExecutingBatch
+    }
+
+    public func presentUndoLastExecution() {
+        guard canUndoExecution else { return }
+        executionUndoResult = nil
+        showUndoExecutionSheet = true
+    }
+
+    /// Puts back everything the last Review & Execute run moved, renamed, or trashed, and re-stages its flags.
+    public func undoLastExecution() async {
+        guard let journal = lastExecutionJournal, canUndoExecution else { return }
+        isUndoingExecution = true
+        cancelBuildingPreviews()
+        burstScanTask?.cancel()
+        metadataLoadTask?.cancel()
+        cancelAllImageLoadTasks()
+        await imagePipeline.pauseAllDecodingForBatchExecution()
+        let result = await ExecutionUndoService(statePersistence: statePersistence).undo(journal)
+        await imagePipeline.resumeDecodingAfterBatchExecution()
+
+        // Only folders that were left alone can be tried again; everything else has already been put back.
+        let remaining = result.untouchedFolders.isEmpty
+            ? nil
+            : ExecutionJournal(executedAt: journal.executedAt, folders: result.untouchedFolders.reversed())
+        lastExecutionJournal = remaining
+        journalStore.save(remaining)
+
+        if let editingRoot {
+            for folder in journal.folders {
+                for case .renamedFolder(let from, let to) in folder.steps where from == folder.shootFolder {
+                    guard let oldPath = PathMirrorService.relativePath(from: editingRoot, to: to),
+                          let newPath = PathMirrorService.relativePath(from: editingRoot, to: from),
+                          selectedFolderPaths.remove(oldPath) != nil else { continue }
+                    selectedFolderPaths.insert(newPath)
+                }
+            }
+            await loadEditingWorkspaceOffMain(preservingSelection: true)
+        } else if let folder = journal.folders.first?.shootFolder {
+            openShootFolder(folder)
+        }
+        if let finalRoot {
+            libraryViewModel.refresh(finalRoot: finalRoot)
+        }
+        executionUndoResult = result
+        isUndoingExecution = false
     }
 
     // MARK: - Navigation (with Burst-Aware Zoom Persistence)
@@ -2839,7 +2902,7 @@ public final class CullingViewModel: ObservableObject {
         modifiers: NSEvent.ModifierFlags,
         characters: String?
     ) -> Bool {
-        if showFolderSetupSheet || showReviewSheet || showSettingsSheet || renameTargetSummary != nil || showMergeFoldersSheet {
+        if showFolderSetupSheet || showReviewSheet || showUndoExecutionSheet || showSettingsSheet || renameTargetSummary != nil || showMergeFoldersSheet {
             return false
         }
         // Ignore key events meant for secondary windows (such as the resizable SD Card Importer window)

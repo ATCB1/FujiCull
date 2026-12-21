@@ -46,6 +46,7 @@ public struct MergeShootFoldersResult: Sendable {
 /// `EDITING/<rel>/`, `EDITING/jpegs/<rel>/`, `FINAL/<rel>/` (including `misc/`),
 /// paired filenames, and `.cull_state.json` manifests completely aligned.
 /// Runs on `BatchExecutionEngine.fileOperationsQueue` so UI and decoders never block.
+/// Each rename or merge either finishes or puts every file back where it was.
 public struct ShootFolderManagementService: Sendable {
     private let scanner: FolderScanner
     private let statePersistence: CullStatePersistence
@@ -110,11 +111,15 @@ public struct ShootFolderManagementService: Sendable {
         renameMode: ImportRenameMode,
         zeroPadNumbers: Bool
     ) async throws -> RenameShootFolderResult {
-        try await withCheckedThrowingContinuation { continuation in
+        let activity = FileOperationActivity.shared.begin("Renaming a shoot folder")
+        defer { activity.end() }
+        return try await withCheckedThrowingContinuation { continuation in
             BatchExecutionEngine.fileOperationsQueue.async {
+                let moves = MoveTransaction()
                 do {
                     let result = try autoreleasepool {
                         try self.renameShootFolderSync(
+                            moves: moves,
                             shootFolder: shootFolder,
                             newFolderName: rawNewName,
                             editingRoot: editingRoot,
@@ -126,6 +131,7 @@ public struct ShootFolderManagementService: Sendable {
                     }
                     continuation.resume(returning: result)
                 } catch {
+                    moves.rollBack()
                     continuation.resume(throwing: error)
                 }
             }
@@ -133,6 +139,7 @@ public struct ShootFolderManagementService: Sendable {
     }
 
     private func renameShootFolderSync(
+        moves: MoveTransaction,
         shootFolder: URL,
         newFolderName rawNewName: String,
         editingRoot: URL,
@@ -222,7 +229,7 @@ public struct ShootFolderManagementService: Sendable {
 
         // 1. Rename EDITING/<oldRel> -> EDITING/<newRel>
         if !sameExactPath {
-            try moveDirectorySafely(from: canonicalOldShoot, to: newShootURL, caseOnly: caseOnlyRename, fm: fm)
+            try moveDirectorySafely(from: canonicalOldShoot, to: newShootURL, caseOnly: caseOnlyRename, moves: moves)
         }
 
         // 2. Rename EDITING/jpegs/<oldRel> -> EDITING/jpegs/<newRel> if present
@@ -233,7 +240,7 @@ public struct ShootFolderManagementService: Sendable {
                 try fm.createDirectory(at: newParent, withIntermediateDirectories: true)
             }
             let caseOnlyJPEG = oldJPEG.path.lowercased() == newJPEG.path.lowercased()
-            try moveDirectorySafely(from: oldJPEG, to: newJPEG, caseOnly: caseOnlyJPEG, fm: fm)
+            try moveDirectorySafely(from: oldJPEG, to: newJPEG, caseOnly: caseOnlyJPEG, moves: moves)
             didRenameJPEGs = true
         }
 
@@ -245,7 +252,7 @@ public struct ShootFolderManagementService: Sendable {
                 try fm.createDirectory(at: newParent, withIntermediateDirectories: true)
             }
             let caseOnlyFinal = oldFinal.path.lowercased() == newFinal.path.lowercased()
-            try moveDirectorySafely(from: oldFinal, to: newFinal, caseOnly: caseOnlyFinal, fm: fm)
+            try moveDirectorySafely(from: oldFinal, to: newFinal, caseOnly: caseOnlyFinal, moves: moves)
             didRenameFinal = true
         }
 
@@ -272,7 +279,7 @@ public struct ShootFolderManagementService: Sendable {
 
             let totalPairs = datedPairs.count
             var stemMapping: [String: String] = [:] // lowercased old baseName -> new baseName
-            var stagingMoves: [(tempURL: URL, finalURL: URL)] = []
+            var staging = TwoStepRename(moves: moves)
 
             for (idx, entry) in datedPairs.enumerated() {
                 let pair = entry.pair
@@ -291,51 +298,32 @@ public struct ShootFolderManagementService: Sendable {
                     let ext = rawURL.pathExtension
                     let targetName = ext.isEmpty ? newBase : "\(newBase).\(ext)"
                     let finalURL = rawURL.deletingLastPathComponent().appendingPathComponent(targetName)
-                    if rawURL.path != finalURL.path {
-                        let tempURL = rawURL.deletingLastPathComponent()
-                            .appendingPathComponent(".__fc_rename_\(UUID().uuidString)_\(targetName)")
-                        try fm.moveItem(at: rawURL, to: tempURL)
-                        stagingMoves.append((tempURL, finalURL))
-                        pairChanged = true
-                    }
+                    if try staging.parkRAW(rawURL, for: finalURL) { pairChanged = true }
                 }
                 if let jpegURL = pair.jpegURL {
                     let ext = jpegURL.pathExtension
                     let targetName = ext.isEmpty ? newBase : "\(newBase).\(ext)"
                     let finalURL = jpegURL.deletingLastPathComponent().appendingPathComponent(targetName)
-                    if jpegURL.path != finalURL.path {
-                        let tempURL = jpegURL.deletingLastPathComponent()
-                            .appendingPathComponent(".__fc_rename_\(UUID().uuidString)_\(targetName)")
-                        try fm.moveItem(at: jpegURL, to: tempURL)
-                        stagingMoves.append((tempURL, finalURL))
-                        pairChanged = true
-                    }
+                    if try staging.park(jpegURL, for: finalURL) { pairChanged = true }
                 }
                 if pairChanged { renamedPairCount += 1 }
             }
 
-            // Phase 2 of two-step rename: commit temp files -> final targets
-            for move in stagingMoves {
-                var dest = move.finalURL
-                if fm.fileExists(atPath: dest.path) {
-                    dest = BatchExecutionEngine.uniqueDestinationURL(for: dest, avoidingLowercasedPaths: [])
-                }
-                try fm.moveItem(at: move.tempURL, to: dest)
-            }
+            try staging.finish()
 
             // Rename matching exported files in FINAL/<newRel>/ and FINAL/<newRel>/misc/ if present
             if let finalDir = newFinalDir, fm.fileExists(atPath: finalDir.path) {
                 renamedFinalFileCount += try renameMatchingFiles(
                     in: finalDir,
                     stemMapping: stemMapping,
-                    fm: fm
+                    moves: moves
                 )
                 let miscDir = finalDir.appendingPathComponent("misc", isDirectory: true)
                 if fm.fileExists(atPath: miscDir.path) {
                     renamedFinalFileCount += try renameMatchingFiles(
                         in: miscDir,
                         stemMapping: stemMapping,
-                        fm: fm
+                        moves: moves
                     )
                 }
             }
@@ -384,11 +372,15 @@ public struct ShootFolderManagementService: Sendable {
         renameMode: ImportRenameMode,
         zeroPadNumbers: Bool
     ) async throws -> MergeShootFoldersResult {
-        try await withCheckedThrowingContinuation { continuation in
+        let activity = FileOperationActivity.shared.begin("Merging shoot folders")
+        defer { activity.end() }
+        return try await withCheckedThrowingContinuation { continuation in
             BatchExecutionEngine.fileOperationsQueue.async {
+                let moves = MoveTransaction()
                 do {
                     let result = try autoreleasepool {
                         try self.mergeShootFoldersSync(
+                            moves: moves,
                             sourceFolders: sourceFolders,
                             mergedFolderName: rawMergedName,
                             editingRoot: editingRoot,
@@ -400,6 +392,7 @@ public struct ShootFolderManagementService: Sendable {
                     }
                     continuation.resume(returning: result)
                 } catch {
+                    moves.rollBack()
                     continuation.resume(throwing: error)
                 }
             }
@@ -407,6 +400,7 @@ public struct ShootFolderManagementService: Sendable {
     }
 
     private func mergeShootFoldersSync(
+        moves: MoveTransaction,
         sourceFolders rawSources: [URL],
         mergedFolderName rawMergedName: String,
         editingRoot: URL,
@@ -560,8 +554,7 @@ public struct ShootFolderManagementService: Sendable {
         var mergedConfirmed: Set<String> = []
         var reservedBaseNames: Set<String> = []
 
-        var stagedRAWFinalMoves: [(tempURL: URL, finalURL: URL)] = []
-        var stagedJPEGFinalMoves: [(tempURL: URL, finalURL: URL)] = []
+        var staging = TwoStepRename(moves: moves)
         var movedRAWCount = 0
         var movedJPEGCount = 0
 
@@ -599,9 +592,7 @@ public struct ShootFolderManagementService: Sendable {
                 let targetName = ext.isEmpty ? newBaseName : "\(newBaseName).\(ext)"
                 let finalURL = targetEditingURL.appendingPathComponent(targetName)
                 if PathMirrorService.canonicalDirectoryURL(rawURL).path != PathMirrorService.canonicalDirectoryURL(finalURL).path {
-                    let tempURL = targetEditingURL.appendingPathComponent(".__fc_merge_\(UUID().uuidString)_\(targetName)")
-                    try fm.moveItem(at: rawURL, to: tempURL)
-                    stagedRAWFinalMoves.append((tempURL, finalURL))
+                    try staging.parkRAW(rawURL, for: finalURL)
                 }
                 movedRAWCount += 1
             }
@@ -611,29 +602,13 @@ public struct ShootFolderManagementService: Sendable {
                 let targetName = ext.isEmpty ? newBaseName : "\(newBaseName).\(ext)"
                 let finalURL = targetMirroredJPEGURL.appendingPathComponent(targetName)
                 if PathMirrorService.canonicalDirectoryURL(jpegURL).path != PathMirrorService.canonicalDirectoryURL(finalURL).path {
-                    let tempURL = targetMirroredJPEGURL.appendingPathComponent(".__fc_merge_\(UUID().uuidString)_\(targetName)")
-                    try fm.moveItem(at: jpegURL, to: tempURL)
-                    stagedJPEGFinalMoves.append((tempURL, finalURL))
+                    try staging.park(jpegURL, for: finalURL)
                 }
                 movedJPEGCount += 1
             }
         }
 
-        // Phase 2: move staged temps into final target names cleanly
-        for move in stagedRAWFinalMoves {
-            var dest = move.finalURL
-            if fm.fileExists(atPath: dest.path) {
-                dest = BatchExecutionEngine.uniqueDestinationURL(for: dest, avoidingLowercasedPaths: [])
-            }
-            try fm.moveItem(at: move.tempURL, to: dest)
-        }
-        for move in stagedJPEGFinalMoves {
-            var dest = move.finalURL
-            if fm.fileExists(atPath: dest.path) {
-                dest = BatchExecutionEngine.uniqueDestinationURL(for: dest, avoidingLowercasedPaths: [])
-            }
-            try fm.moveItem(at: move.tempURL, to: dest)
-        }
+        try staging.finish()
 
         // Move any exported FINAL/<source>/ and FINAL/<source>/misc/ files into FINAL/<merged>/
         var movedFinalCount = 0
@@ -651,7 +626,7 @@ public struct ShootFolderManagementService: Sendable {
                         srcFinal,
                         to: targetFinalURL,
                         stemMapping: stemMap,
-                        fm: fm
+                        moves: moves
                     )
                     let srcMisc = srcFinal.appendingPathComponent("misc", isDirectory: true)
                     if fm.fileExists(atPath: srcMisc.path) {
@@ -662,13 +637,13 @@ public struct ShootFolderManagementService: Sendable {
                             srcMisc,
                             to: targetMiscURL,
                             stemMapping: stemMap,
-                            fm: fm
+                            moves: moves
                         )
                     }
                 } else if renumberChronologically && !stemMap.isEmpty {
-                    movedFinalCount += try renameMatchingFiles(in: targetFinalURL, stemMapping: stemMap, fm: fm)
+                    movedFinalCount += try renameMatchingFiles(in: targetFinalURL, stemMapping: stemMap, moves: moves)
                     if fm.fileExists(atPath: targetMiscURL.path) {
-                        movedFinalCount += try renameMatchingFiles(in: targetMiscURL, stemMapping: stemMap, fm: fm)
+                        movedFinalCount += try renameMatchingFiles(in: targetMiscURL, stemMapping: stemMap, moves: moves)
                     }
                 }
             }
@@ -737,23 +712,24 @@ public struct ShootFolderManagementService: Sendable {
         from source: URL,
         to destination: URL,
         caseOnly: Bool,
-        fm: FileManager
+        moves: MoveTransaction
     ) throws {
         if caseOnly {
             let temp = source.deletingLastPathComponent()
                 .appendingPathComponent(".__fc_case_rename_\(UUID().uuidString)", isDirectory: true)
-            try fm.moveItem(at: source, to: temp)
-            try fm.moveItem(at: temp, to: destination)
+            try moves.move(from: source, to: temp)
+            try moves.move(from: temp, to: destination)
         } else {
-            try fm.moveItem(at: source, to: destination)
+            try moves.move(from: source, to: destination)
         }
     }
 
     private func renameMatchingFiles(
         in directory: URL,
         stemMapping: [String: String],
-        fm: FileManager
+        moves: MoveTransaction
     ) throws -> Int {
+        let fm = FileManager.default
         guard let contents = try? fm.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
@@ -762,7 +738,8 @@ public struct ShootFolderManagementService: Sendable {
             return 0
         }
 
-        var staging: [(tempURL: URL, finalURL: URL)] = []
+        var staging = TwoStepRename(moves: moves)
+        var renamedCount = 0
         for url in contents {
             let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey])
             guard vals?.isRegularFile == true, vals?.isDirectory != true else { continue }
@@ -770,29 +747,19 @@ public struct ShootFolderManagementService: Sendable {
             guard let newStem = stemMapping[oldStem] else { continue }
             let ext = url.pathExtension
             let targetName = ext.isEmpty ? newStem : "\(newStem).\(ext)"
-            let finalURL = directory.appendingPathComponent(targetName)
-            guard url.path != finalURL.path else { continue }
-            let tempURL = directory.appendingPathComponent(".__fc_final_rename_\(UUID().uuidString)_\(targetName)")
-            try fm.moveItem(at: url, to: tempURL)
-            staging.append((tempURL, finalURL))
+            if try staging.park(url, for: directory.appendingPathComponent(targetName)) { renamedCount += 1 }
         }
-
-        for move in staging {
-            var dest = move.finalURL
-            if fm.fileExists(atPath: dest.path) {
-                dest = BatchExecutionEngine.uniqueDestinationURL(for: dest, avoidingLowercasedPaths: [])
-            }
-            try fm.moveItem(at: move.tempURL, to: dest)
-        }
-        return staging.count
+        try staging.finish()
+        return renamedCount
     }
 
     private func moveFilesFromDirectory(
         _ sourceDir: URL,
         to destDir: URL,
         stemMapping: [String: String],
-        fm: FileManager
+        moves: MoveTransaction
     ) throws -> Int {
+        let fm = FileManager.default
         guard let contents = try? fm.contentsOfDirectory(
             at: sourceDir,
             includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
@@ -813,7 +780,7 @@ public struct ShootFolderManagementService: Sendable {
             if fm.fileExists(atPath: destURL.path) {
                 destURL = BatchExecutionEngine.uniqueDestinationURL(for: destURL, avoidingLowercasedPaths: [])
             }
-            try fm.moveItem(at: url, to: destURL)
+            try moves.move(from: url, to: destURL)
             moved += 1
         }
         return moved

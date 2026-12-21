@@ -49,6 +49,7 @@ public struct CanvasBackgroundPopoverView: View {
                     .overlay(RoundedRectangle(cornerRadius: 3).stroke(CullTheme.hairlineBorder, lineWidth: 1))
 
                 Slider(value: $luminance, in: 0.0...1.0)
+                    .accessibilityLabel("Viewer background brightness")
                     .controlSize(.small)
 
                 RoundedRectangle(cornerRadius: 3)

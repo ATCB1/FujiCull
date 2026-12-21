@@ -102,6 +102,8 @@ public struct FilmstripView: View {
                     .opacity(viewModel.currentFlag == nil ? 0.4 : 1.0)
                     .help("Clear staged flag back to Unreviewed (0 or Delete)")
                 }
+                // The filters beside these can scroll, so they are the ones to give way in a narrow window.
+                .fixedSize(horizontal: true, vertical: false)
             }
         }
         .padding(.horizontal, 12)
@@ -214,6 +216,10 @@ public struct FilmstripView: View {
                                 viewModel.resignTextInputFocus()
                                 viewModel.selectPair(id: pair.id)
                             }
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(pair.spokenDescription(flag: viewModel.flag(for: pair)))
+                            .accessibilityAddTraits(viewModel.selectedPairID == pair.id ? [.isButton, .isSelected] : .isButton)
+                            .accessibilityAction { viewModel.selectPair(id: pair.id) }
                         }
                     }
                     .padding(.horizontal, 12)

@@ -23,6 +23,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         bookmarkStore?.releaseAllSecurityScopedResources()
     }
 
+    /// Quitting mid-import or mid-execute would leave the job half done, so offer to finish first.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard FileOperationActivity.shared.isActive else { return .terminateNow }
+
+        let alert = NSAlert()
+        alert.messageText = "FujiCull is still moving or copying photos"
+        alert.informativeText = "Quitting now would leave the job half finished."
+        alert.addButton(withTitle: "Quit When Finished")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            FileOperationActivity.shared.whenIdle {
+                DispatchQueue.main.async { NSApp.terminate(nil) }
+            }
+        }
+        return .terminateCancel
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
     }
@@ -90,6 +107,12 @@ struct FujiCullApp: App {
                     viewModel.openReviewAndExecute()
                 }
                 .disabled(viewModel.pendingActionCount == 0 || (viewModel.editingRoot == nil && viewModel.currentShootFolder == nil))
+
+                Button("Undo Last Execute…") {
+                    viewModel.presentUndoLastExecution()
+                }
+                .keyboardShortcut("z", modifiers: [.command, .option])
+                .disabled(!viewModel.canUndoExecution)
             }
 
             CommandGroup(replacing: .undoRedo) {
@@ -134,6 +157,7 @@ struct FujiCullApp: App {
                 thumbnailWidth: viewModel.importThumbnailWidth,
                 renameMode: viewModel.importRenameMode,
                 zeroPadNumbers: viewModel.importZeroPadNumbers,
+                openRequestCount: viewModel.importWindowRequestCounter,
                 appearanceMode: viewModel.appearanceMode,
                 imagePipeline: viewModel.imagePipeline,
                 onDayCutoffChanged: { viewModel.setImportDayCutoffHour($0) },

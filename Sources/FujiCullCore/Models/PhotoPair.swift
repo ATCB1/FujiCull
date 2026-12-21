@@ -122,6 +122,17 @@ public struct PhotoPair: Identifiable, Hashable, Sendable {
     public var hasRAW: Bool { rawURL != nil }
     public var hasJPEG: Bool { jpegURL != nil }
 
+    /// What VoiceOver reads for this shot's thumbnail.
+    func spokenDescription(flag: CullFlag?) -> String {
+        let files: String
+        switch pairType {
+        case .paired: files = "RAW and JPEG"
+        case .rawOnly: files = "RAW only"
+        case .jpegOnly: files = "JPEG only"
+        }
+        return "\(baseName), \(files), \(flag?.title ?? "not flagged")"
+    }
+
     public var pairType: PairType {
         switch (rawURL != nil, jpegURL != nil) {
         case (true, true): return .paired

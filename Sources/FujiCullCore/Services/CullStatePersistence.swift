@@ -61,7 +61,8 @@ public struct LoadedCullState: Sendable {
 /// Persists staged culling flags and confirmed `Keep Both` selections inside the active shoot folder
 /// as a hidden `.cull_state.json` file so sessions survive app restarts without modifying photo files on keystroke.
 public struct CullStatePersistence: Sendable {
-    public static let fileName = ".cull_state.json"
+    static let fileNamePrefix = ".cull_state"
+    public static let fileName = "\(fileNamePrefix).json"
 
     public init() {}
 
@@ -69,18 +70,22 @@ public struct CullStatePersistence: Sendable {
         shootFolder.appendingPathComponent(Self.fileName, isDirectory: false)
     }
 
+    /// Reads the stored document, or `nil` when there is none or this version cannot understand it.
+    func readDocument(in shootFolder: URL) -> CullStateDocument? {
+        guard let data = try? Data(contentsOf: stateFileURL(for: shootFolder)) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let document = try? decoder.decode(CullStateDocument.self, from: data),
+              document.schemaVersion <= CullStateDocument.currentSchemaVersion else {
+            return nil
+        }
+        return document
+    }
+
     /// Loads staged flags and confirmed `Keep Both` records from `<shootFolder>/.cull_state.json`,
     /// filtering out stale or incompatible entries.
     public func loadState(from shootFolder: URL, validPairs: [PhotoPair]) -> LoadedCullState {
-        let url = stateFileURL(for: shootFolder)
-        guard FileManager.default.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: url) else {
-            return LoadedCullState(decisions: [:], confirmedKeepBoth: [])
-        }
-
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let document = try? decoder.decode(CullStateDocument.self, from: data) else {
+        guard let document = readDocument(in: shootFolder) else {
             return LoadedCullState(decisions: [:], confirmedKeepBoth: [])
         }
 
@@ -116,15 +121,7 @@ public struct CullStatePersistence: Sendable {
     /// Loads `.cull_state.json`, prunes any stale keys referencing files deleted externally on disk,
     /// and atomically rewrites (or removes if empty) `.cull_state.json` when stale entries were dropped.
     public func loadAndPruneState(from shootFolder: URL, validPairs: [PhotoPair]) -> LoadedCullState {
-        let url = stateFileURL(for: shootFolder)
-        guard FileManager.default.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: url) else {
-            return LoadedCullState(decisions: [:], confirmedKeepBoth: [])
-        }
-
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let document = try? decoder.decode(CullStateDocument.self, from: data) else {
+        guard let document = readDocument(in: shootFolder) else {
             return LoadedCullState(decisions: [:], confirmedKeepBoth: [])
         }
 
@@ -177,7 +174,20 @@ public struct CullStatePersistence: Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(document)
+        try setAsideUnreadableStateFile(in: shootFolder)
         try data.write(to: url, options: [.atomic])
+    }
+
+    /// Renames a state file this version cannot read (damaged, or written by a newer FujiCull) so that saving
+    /// never destroys the decisions inside it.
+    private func setAsideUnreadableStateFile(in shootFolder: URL) throws {
+        let url = stateFileURL(for: shootFolder)
+        guard FileManager.default.fileExists(atPath: url.path), readDocument(in: shootFolder) == nil else { return }
+        let backup = shootFolder.appendingPathComponent(
+            "\(Self.fileNamePrefix).unreadable-\(UUID().uuidString.prefix(8)).json",
+            isDirectory: false
+        )
+        try FileManager.default.moveItem(at: url, to: backup)
     }
 
     /// Removes ONLY the internal `.cull_state.json` session metadata file (never user photo files).
@@ -185,6 +195,10 @@ public struct CullStatePersistence: Sendable {
         let url = stateFileURL(for: shootFolder)
         guard url.lastPathComponent == Self.fileName,
               FileManager.default.fileExists(atPath: url.path) else {
+            return
+        }
+        guard readDocument(in: shootFolder) != nil else {
+            try? setAsideUnreadableStateFile(in: shootFolder)
             return
         }
         // Safe: targets strictly our hidden `.cull_state.json` metadata file, never user photos.

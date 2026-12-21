@@ -18,6 +18,7 @@ public struct SDCardImportSheet: View {
     public let liveFinalRoot: URL?
     public let liveRenameMode: ImportRenameMode
     public let liveZeroPadNumbers: Bool
+    public let openRequestCount: Int
     public let appearanceMode: AppAppearanceMode
     public let onWindowSizeChanged: (CGSize) -> Void
     public let onOpenImportedFolder: (URL) -> Void
@@ -31,6 +32,7 @@ public struct SDCardImportSheet: View {
         thumbnailWidth: Double,
         renameMode: ImportRenameMode,
         zeroPadNumbers: Bool,
+        openRequestCount: Int = 0,
         appearanceMode: AppAppearanceMode,
         imagePipeline: ImageCachePipeline,
         onDayCutoffChanged: @escaping (Int) -> Void,
@@ -59,6 +61,7 @@ public struct SDCardImportSheet: View {
         self.liveFinalRoot = finalRoot
         self.liveRenameMode = renameMode
         self.liveZeroPadNumbers = zeroPadNumbers
+        self.openRequestCount = openRequestCount
         self.appearanceMode = appearanceMode
         self.onWindowSizeChanged = onWindowSizeChanged
         self.onOpenImportedFolder = onOpenImportedFolder
@@ -92,7 +95,8 @@ public struct SDCardImportSheet: View {
             ImportWindowConfigurator(
                 minSize: NSSize(width: 860, height: 600),
                 appearanceMode: appearanceMode,
-                onSizeChanged: onWindowSizeChanged
+                onSizeChanged: onWindowSizeChanged,
+                onClosed: { importVM.handleWindowClosed() }
             )
         )
         .background(CullTheme.surfaceBackground)
@@ -110,12 +114,22 @@ public struct SDCardImportSheet: View {
         .onChange(of: liveZeroPadNumbers) { _, newPad in
             importVM.zeroPadNumbers = newPad
         }
+        // The view outlives its window, so `onAppear` only covers the first time the importer is opened.
+        .onChange(of: openRequestCount) {
+            importVM.handleVolumesChanged()
+        }
         .onAppear {
             importVM.editingRoot = liveEditingRoot
             importVM.finalRoot = liveFinalRoot
             importVM.renameMode = liveRenameMode
             importVM.zeroPadNumbers = liveZeroPadNumbers
-            importVM.refreshDetectedCards()
+            importVM.handleVolumesChanged()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
+            importVM.handleVolumesChanged()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in
+            importVM.handleVolumesChanged()
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("FujiCullRefreshImporterWindow"))) { _ in
             importVM.refreshMountedCardsAndActiveSource()
@@ -163,6 +177,7 @@ public struct SDCardImportSheet: View {
                         ),
                         in: 100...300
                     )
+                    .accessibilityLabel("Thumbnail size")
                     .controlSize(.mini)
                     .frame(width: 96)
                     Image(systemName: "photo")
@@ -376,6 +391,7 @@ public struct SDCardImportSheet: View {
                                 ImportSelectableTile(
                                     item: item,
                                     isSelected: importVM.selectedItemIDs.contains(item.id),
+                                    wasImportedBefore: importVM.previouslyImportedIDs.contains(item.id),
                                     thumbnailHeight: thumbHeight,
                                     dayLabel: ImportGroupingEngine.shootingDayString(
                                         for: item.captureDate,
@@ -407,6 +423,14 @@ public struct SDCardImportSheet: View {
                     .font(.system(size: 11))
                     .foregroundStyle(CullTheme.mutedText)
                 Spacer()
+                if !importVM.previouslyImportedIDs.isEmpty {
+                    let importedCount = importVM.previouslyImportedIDs.count
+                    Text(importedCount == importVM.allScannedItems.count
+                        ? "All of these have been imported before"
+                        : "\(importedCount) imported before")
+                        .font(.system(size: 11))
+                        .foregroundStyle(CullTheme.secondaryText)
+                }
                 if !importVM.allScannedItems.isEmpty {
                     Text("\(importVM.selectedItemIDs.count) of \(importVM.allScannedItems.count) shots selected (\(PhotoMetadata.formatBytes(importVM.selectedTotalBytes)))")
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -507,6 +531,11 @@ public struct SDCardImportSheet: View {
                         .help("Select ONLY the photos in the current date view and deselect all others")
                     Button("Deselect Shown") { importVM.deselectAllVisible() }
                         .controlSize(.small)
+                    if !importVM.previouslyImportedIDs.isEmpty {
+                        Button("Only New") { importVM.selectOnlyNew() }
+                            .controlSize(.small)
+                            .help("Select every photo on this card that has not been imported before")
+                    }
                     Button("Clear Selected") { importVM.clearAllSelected() }
                         .controlSize(.small)
                         .disabled(importVM.selectedItemIDs.isEmpty)
@@ -591,7 +620,7 @@ public struct SDCardImportSheet: View {
                         )
                     ) {
                         ForEach(0..<13, id: \.self) { hour in
-                            Text(String(format: "%02d:00 AM", hour == 0 ? 12 : hour)).tag(hour)
+                            Text(String(format: "%02d:00 %@", hour == 0 ? 12 : hour, hour == 12 ? "PM" : "AM")).tag(hour)
                         }
                     }
                     .labelsHidden()
@@ -714,9 +743,16 @@ public struct SDCardImportSheet: View {
             Rectangle().fill(CullTheme.hairlineBorder).frame(height: 1)
 
             HStack {
-                Text("Drag any divider bar up/down across rows, hover between thumbnails to split mid-row, or click Merge with above.")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(CullTheme.mutedText)
+                if let shortfall = importVM.spaceShortfallBytes {
+                    Label("These may not fit: free up about \(PhotoMetadata.formatBytes(shortfall)) first.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(CullFlag.keepBoth.badgeColor)
+                        .help("If the disk fills up, the import stops and keeps what it has copied so far")
+                } else {
+                    Text("Drag any divider bar up/down across rows, hover between thumbnails to split mid-row, or click Merge with above.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(CullTheme.mutedText)
+                }
                 Spacer()
                 Text("\(groups.count) folder\(groups.count == 1 ? "" : "s") · \(importVM.selectedTotalFiles) files (\(PhotoMetadata.formatBytes(importVM.selectedTotalBytes)))")
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -751,7 +787,7 @@ public struct SDCardImportSheet: View {
             Text("Copying Photos into EDITING/ & EDITING/jpegs/…")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(CullTheme.primaryText)
-            Text("Source files on the SD card are never moved or deleted. Only allowlisted image formats are copied.")
+            Text("Every copy is checked against the original. Nothing on the card is moved or deleted.")
                 .font(.system(size: 12))
                 .foregroundStyle(CullTheme.secondaryText)
 
@@ -777,6 +813,12 @@ public struct SDCardImportSheet: View {
                         .foregroundStyle(CullTheme.mutedText)
                 }
             }
+
+            Button(importVM.isStoppingImport ? "Stopping…" : "Stop Import") {
+                importVM.stopImport()
+            }
+            .disabled(importVM.isStoppingImport)
+            .help("Finishes the photo being copied, then stops. Photos already copied are kept.")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(CullTheme.canvasBackground)
@@ -793,7 +835,7 @@ public struct SDCardImportSheet: View {
                         .font(.system(size: 26))
                         .foregroundStyle(result.allSucceeded ? CullFlag.keepJPEG.badgeColor : CullFlag.keepBoth.badgeColor)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(result.allSucceeded ? "Import Complete" : "Import Completed with Warnings")
+                        Text(result.wasCancelled ? "Import Stopped" : result.allSucceeded ? "Import Complete" : "Import Completed with Warnings")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(CullTheme.primaryText)
                         Text("Copied \(result.copiedFilesCount) file\(result.copiedFilesCount == 1 ? "" : "s") · Skipped \(result.skippedIdenticalCount) identical · \(result.failures.count) error\(result.failures.count == 1 ? "" : "s")")
@@ -874,6 +916,21 @@ public struct SDCardImportSheet: View {
                 Spacer()
 
                 HStack {
+                    if importVM.isEjecting {
+                        ProgressView().controlSize(.small)
+                        Text("Ejecting…")
+                            .font(.system(size: 11))
+                            .foregroundStyle(CullTheme.secondaryText)
+                    } else {
+                        if let card = importVM.ejectableCard {
+                            Button("Eject \"\(card.name)\"") { importVM.ejectCard() }
+                        }
+                        if let message = importVM.ejectMessage {
+                            Text(message)
+                                .font(.system(size: 11))
+                                .foregroundStyle(CullTheme.secondaryText)
+                        }
+                    }
                     Spacer()
                     Button("Done") {
                         dismiss()
@@ -891,6 +948,7 @@ public struct SDCardImportSheet: View {
 private struct ImportSelectableTile: View {
     let item: ImportPhotoItem
     let isSelected: Bool
+    let wasImportedBefore: Bool
     let thumbnailHeight: CGFloat
     let dayLabel: String
     let imagePipeline: ImageCachePipeline
@@ -936,6 +994,17 @@ private struct ImportSelectableTile: View {
                             .background(RoundedRectangle(cornerRadius: 3).fill(Color(white: 0.10, opacity: 0.80)))
                     }
                     Spacer()
+                    if wasImportedBefore {
+                        HStack {
+                            Label("Imported", systemImage: "checkmark")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(RoundedRectangle(cornerRadius: 3).fill(Color(white: 0.10, opacity: 0.80)))
+                            Spacer()
+                        }
+                    }
                 }
                 .padding(6)
             }
@@ -968,6 +1037,10 @@ private struct ImportSelectableTile: View {
         )
         .contentShape(Rectangle())
         .onTapGesture(perform: onTap)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(item.baseName), \(item.pairType.badgeLabel), \(dayLabel)\(wasImportedBefore ? ", imported before" : "")")
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(.default, onTap)
         .task(id: "\(item.thumbnailSourceURL?.path ?? "")-\(requestPx)") {
             guard let url = item.thumbnailSourceURL else {
                 thumb = nil
@@ -1035,6 +1108,7 @@ private struct ImportGroupSectionCard: View {
                     }
                     .buttonStyle(.plain)
                     .help(isCollapsed ? "Expand group thumbnails" : "Collapse group thumbnails")
+                    .accessibilityLabel(isCollapsed ? "Expand group thumbnails" : "Collapse group thumbnails")
 
                     Text(group.dateRangeLabel)
                         .font(.system(size: 13, weight: .semibold, design: .monospaced))
@@ -1152,6 +1226,7 @@ private struct InlineSplitAffordance: View {
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
         .help("Split group here")
+        .accessibilityLabel("Split group here")
     }
 }
 
@@ -1329,6 +1404,7 @@ private struct DraggableGroupSeparatorBar: View {
                 .buttonStyle(.plain)
                 .background(RoundedRectangle(cornerRadius: 4).fill(CullTheme.elevatedSurface))
                 .help("Move last photo of upper group into lower group")
+                .accessibilityLabel("Move last photo of upper group into lower group")
 
                 Button {
                     onNudge(1)
@@ -1340,6 +1416,7 @@ private struct DraggableGroupSeparatorBar: View {
                 .buttonStyle(.plain)
                 .background(RoundedRectangle(cornerRadius: 4).fill(CullTheme.elevatedSurface))
                 .help("Move first photo of lower group into upper group")
+                .accessibilityLabel("Move first photo of lower group into upper group")
             }
 
             Button(action: onMergeWithAbove) {

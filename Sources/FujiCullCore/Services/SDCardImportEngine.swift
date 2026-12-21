@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 /// Safe **copy-only** SD card importer using the visible `EDITING/jpegs/` mirrored architecture,
@@ -7,7 +6,9 @@ import Foundation
 /// Guarantees:
 /// - Strict image-only extension allowlist (`raf`, `cr2`, `cr3`, `arw`, `nef`, `dng`, `jpg`, `jpeg`)
 ///   enforced at the copy stage as well as scanning — videos and sidecars are never copied.
-/// - NEVER moves, trashes, or deletes any file on the SD card / source volume (`copyItem` only).
+/// - NEVER moves, trashes, or deletes any file on the SD card / source volume.
+/// - Every copy is checked against the original before it appears under its real name (see `VerifiedCopy`).
+/// - A RAW and JPEG pair always shares one name, and never takes a name that a different photo already uses.
 /// - Copies RAWs into `EDITING/<folderName>/` and JPEGs into `EDITING/jpegs/<folderName>/`.
 /// - Always creates the anchor folder `EDITING/<folderName>/` even for JPEG-only shoots.
 /// - Supports merging overlapping import groups into existing shoot folders (inheriting custom descriptions,
@@ -24,9 +25,12 @@ public struct SDCardImportEngine: Sendable {
         zeroPadNumbers: Bool = false,
         appendSuffixOnDifferentConflict: Bool = false,
         overlapResolutions: [UUID: ImportOverlapChoice] = [:],
+        cancellation: CancellationFlag = CancellationFlag(),
         onProgress: @escaping @Sendable (ImportCopyProgress) -> Void
     ) async -> ImportExecutionResult {
-        await withCheckedContinuation { continuation in
+        let activity = FileOperationActivity.shared.begin("Importing photos")
+        defer { activity.end() }
+        return await withCheckedContinuation { continuation in
             BatchExecutionEngine.fileOperationsQueue.async {
                 let result = autoreleasepool {
                     Self.executeCopyImportSync(
@@ -37,6 +41,7 @@ public struct SDCardImportEngine: Sendable {
                         zeroPadNumbers: zeroPadNumbers,
                         appendSuffixOnDifferentConflict: appendSuffixOnDifferentConflict,
                         overlapResolutions: overlapResolutions,
+                        cancellation: cancellation,
                         onProgress: onProgress
                     )
                 }
@@ -53,6 +58,7 @@ public struct SDCardImportEngine: Sendable {
         zeroPadNumbers: Bool,
         appendSuffixOnDifferentConflict: Bool,
         overlapResolutions: [UUID: ImportOverlapChoice],
+        cancellation: CancellationFlag,
         onProgress: @escaping @Sendable (ImportCopyProgress) -> Void
     ) -> ImportExecutionResult {
         let fm = FileManager.default
@@ -72,12 +78,15 @@ public struct SDCardImportEngine: Sendable {
         var totalSkippedConflict = 0
         var folderSummaries: [ImportedFolderSummary] = []
         var failures: [ImportCopyFailure] = []
+        var completedItemIDs: Set<String> = []
+        /// Set once nothing further can be copied, e.g. the card was pulled out or the disk is full.
+        var hasStopped = false
 
         // If two groups merge into the same existing folder and the first group extends its date-range folder name,
         // track the redirected folder URL so the second group targets the already-renamed folder cleanly.
         var redirectedFolderURLs: [URL: URL] = [:]
 
-        for group in groups {
+        for group in groups where !hasStopped && !cancellation.isCancelled {
             let choice = overlapResolutions[group.id]
             let rawDestDir: URL
             let jpegDestDir: URL
@@ -130,6 +139,10 @@ public struct SDCardImportEngine: Sendable {
             var groupCopied = 0
             var groupSkippedIdentical = 0
 
+            let foldersToRemoveIfUnused = [jpegDestDir, rawDestDir].filter { !fm.fileExists(atPath: $0.path) }
+            // `rmdir` only ever removes a folder that is completely empty.
+            defer { foldersToRemoveIfUnused.forEach { rmdir($0.path) } }
+
             // Always create the anchor shoot folder inside EDITING/ (even for JPEG-only shoots!)
             do {
                 if !fm.fileExists(atPath: rawDestDir.path) {
@@ -169,9 +182,10 @@ public struct SDCardImportEngine: Sendable {
                 }
             }
 
-            // Index existing files in rawDestDir and jpegDestDir by byte size for O(1) identical-file detection
-            var existingRAWsBySize = Self.indexFilesBySize(in: rawDestDir)
-            var existingJPEGsBySize = Self.indexFilesBySize(in: jpegDestDir)
+            VerifiedCopy.removeLeftovers(in: rawDestDir)
+            VerifiedCopy.removeLeftovers(in: jpegDestDir)
+            let rawIndex = ImportDestinationIndex(folder: rawDestDir)
+            let jpegIndex = ImportDestinationIndex(folder: jpegDestDir)
 
             // Determine starting sequence number when appending/merging into an existing folder
             let highestExisting = ImportNamingEngine.highestExistingSequenceNumber(
@@ -188,21 +202,32 @@ public struct SDCardImportEngine: Sendable {
                 let validJPEG = item.jpegURL.flatMap { SupportedMediaExtensions.isAllowedImageURL($0) && SupportedMediaExtensions.isJPEG($0.pathExtension) ? $0 : nil }
                 guard validRAW != nil || validJPEG != nil else { continue }
 
-                // Skip exact duplicates already present in destination (size + streaming SHA-256 match)
-                // BEFORE consuming a new sequence number so merging/re-importing never duplicates or creates gaps.
-                let rawAlreadyPresent = validRAW.map { Self.findIdenticalFile(to: $0, in: existingRAWsBySize) != nil } ?? true
-                let jpegAlreadyPresent = validJPEG.map { Self.findIdenticalFile(to: $0, in: existingJPEGsBySize) != nil } ?? true
-                if rawAlreadyPresent && jpegAlreadyPresent {
-                    let pairCount = (validRAW != nil ? 1 : 0) + (validJPEG != nil ? 1 : 0)
-                    totalSkippedIdentical += pairCount
-                    groupSkippedIdentical += pairCount
-                    completedFiles += pairCount
+                // Between shots is the only safe place to stop: it never leaves a RAW without its JPEG.
+                if hasStopped || cancellation.isCancelled { break }
+
+                // Look for exact duplicates BEFORE consuming a sequence number so re-importing never creates gaps.
+                let existingRAW = validRAW.flatMap(rawIndex.match)
+                let existingJPEG = validJPEG.flatMap(jpegIndex.match)
+                let alreadyPresentCount = (existingRAW == nil ? 0 : 1) + (existingJPEG == nil ? 0 : 1)
+                totalSkippedIdentical += alreadyPresentCount
+                groupSkippedIdentical += alreadyPresentCount
+                completedFiles += alreadyPresentCount
+
+                let missingHalves: [(source: URL, folder: URL, index: ImportDestinationIndex)] = [
+                    existingRAW == nil ? validRAW.map { ($0, rawDestDir, rawIndex) } : nil,
+                    existingJPEG == nil ? validJPEG.map { ($0, jpegDestDir, jpegIndex) } : nil
+                ].compactMap { $0 }
+                guard !missingHalves.isEmpty else {
+                    completedItemIDs.insert(item.id)
                     continue
                 }
 
                 // Assign ONE shared base filename for the entire pair so RAW + JPEG pairing stays 100% intact
-                let assignedBaseName: String
-                if renameMode == .keepOriginal {
+                var assignedBaseName: String
+                if let existing = existingRAW ?? existingJPEG {
+                    // Half the pair is here already, so the other half has to join it under the same name.
+                    assignedBaseName = existing.deletingPathExtension().lastPathComponent
+                } else if renameMode == .keepOriginal {
                     assignedBaseName = item.baseName
                 } else {
                     assignedBaseName = ImportNamingEngine.formattedBaseName(
@@ -216,79 +241,64 @@ public struct SDCardImportEngine: Sendable {
                     nextSequence += 1
                 }
 
-                let pairTasks: [(sourceURL: URL, destDir: URL, isRAW: Bool)] = [
-                    validRAW.map { ($0, rawDestDir, true) },
-                    validJPEG.map { ($0, jpegDestDir, false) }
-                ].compactMap { $0 }
-
-                for task in pairTasks {
-                    let sourceURL = task.sourceURL
-                    // Belt-and-suspenders allowlist guard right before copy
-                    guard SupportedMediaExtensions.isAllowedImageURL(sourceURL) else {
+                // A name used by a different photo is off limits to both halves; sharing it would pair unrelated photos.
+                func isTaken(_ name: String) -> Bool {
+                    (rawIndex.files(named: name) + jpegIndex.files(named: name))
+                        .contains { $0 != existingRAW && $0 != existingJPEG }
+                }
+                if isTaken(assignedBaseName) {
+                    guard appendSuffixOnDifferentConflict else {
+                        totalSkippedConflict += missingHalves.count
+                        completedFiles += missingHalves.count
+                        failures.append(
+                            ImportCopyFailure(
+                                fileName: missingHalves.map(\.source.lastPathComponent).joined(separator: " + "),
+                                message: "A different photo named \"\(assignedBaseName)\" already exists in \(folderDisplayName) — skipped to prevent overwrite."
+                            )
+                        )
                         continue
                     }
+                    let original = assignedBaseName
+                    assignedBaseName = (1...).lazy.map { "\(original)_\($0)" }.first { !isTaken($0) } ?? original
+                }
 
+                var copiedEveryHalf = true
+                for half in missingHalves {
                     onProgress(
                         ImportCopyProgress(
                             completedFiles: completedFiles,
                             totalFiles: totalFiles,
-                            currentFileName: sourceURL.lastPathComponent,
+                            currentFileName: half.source.lastPathComponent,
                             currentDestinationFolderName: folderDisplayName
                         )
                     )
 
-                    let ext = sourceURL.pathExtension
-                    let targetFileName = ext.isEmpty ? assignedBaseName : "\(assignedBaseName).\(ext)"
-                    var targetURL = task.destDir.appendingPathComponent(targetFileName)
-
-                    if fm.fileExists(atPath: targetURL.path) {
-                        if Self.filesAreIdentical(sourceURL, targetURL) {
-                            totalSkippedIdentical += 1
-                            groupSkippedIdentical += 1
-                            completedFiles += 1
-                            continue
-                        } else if appendSuffixOnDifferentConflict {
-                            targetURL = BatchExecutionEngine.uniqueDestinationURL(
-                                for: targetURL,
-                                avoidingLowercasedPaths: []
-                            )
-                        } else {
-                            totalSkippedConflict += 1
-                            failures.append(
-                                ImportCopyFailure(
-                                    fileName: targetFileName,
-                                    message: "A different file named \"\(targetFileName)\" already exists in \(folderDisplayName) — skipped to prevent overwrite."
-                                )
-                            )
-                            completedFiles += 1
-                            continue
-                        }
-                    }
-
+                    let target = half.folder.appendingPathComponent("\(assignedBaseName).\(half.source.pathExtension)")
                     do {
                         // Strictly COPY-ONLY: never move or delete any file on the source SD card!
-                        try fm.copyItem(at: sourceURL, to: targetURL)
+                        let digest = try VerifiedCopy.copy(half.source, to: target)
+                        let size = try? target.resourceValues(forKeys: [.fileSizeKey]).fileSize
+                        half.index.add(target, size: size, digest: digest)
                         totalCopied += 1
                         groupCopied += 1
-                        let copiedSize = Int64((try? targetURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1)
-                        if copiedSize >= 0 {
-                            if task.isRAW {
-                                existingRAWsBySize[copiedSize, default: []].append(targetURL)
-                            } else {
-                                existingJPEGsBySize[copiedSize, default: []].append(targetURL)
-                            }
-                        }
+                        completedFiles += 1
                     } catch {
+                        copiedEveryHalf = false
+                        if let reason = reasonToStop(after: error, copying: half.source) {
+                            failures.append(ImportCopyFailure(fileName: "Import stopped", message: reason))
+                            hasStopped = true
+                            break
+                        }
+                        completedFiles += 1
                         failures.append(
                             ImportCopyFailure(
-                                fileName: sourceURL.lastPathComponent,
+                                fileName: half.source.lastPathComponent,
                                 message: error.localizedDescription
                             )
                         )
                     }
-
-                    completedFiles += 1
                 }
+                if copiedEveryHalf { completedItemIDs.insert(item.id) }
             }
 
             if groupCopied > 0 || groupSkippedIdentical > 0 {
@@ -303,22 +313,47 @@ public struct SDCardImportEngine: Sendable {
             }
         }
 
-        onProgress(
-            ImportCopyProgress(
-                completedFiles: totalFiles,
-                totalFiles: totalFiles,
-                currentFileName: "Import complete",
-                currentDestinationFolderName: ""
-            )
-        )
-
         return ImportExecutionResult(
             copiedFilesCount: totalCopied,
             skippedIdenticalCount: totalSkippedIdentical,
             skippedConflictCount: totalSkippedConflict,
             importedFolders: folderSummaries,
-            failures: failures
+            failures: failures,
+            completedItemIDs: completedItemIDs,
+            wasCancelled: cancellation.isCancelled && completedFiles < totalFiles
         )
+    }
+
+    /// Explains why no more photos can be copied after `error`, or returns `nil` if only this photo is affected.
+    private static func reasonToStop(after error: Error, copying source: URL) -> String? {
+        if !FileManager.default.fileExists(atPath: source.deletingLastPathComponent().path) {
+            return "The card or source folder was disconnected. Photos copied before that are safe; reconnect it and import again to get the rest."
+        }
+        let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError
+        let isDiskFull = [error as NSError, underlying].compactMap { $0 }.contains {
+            ($0.domain == NSPOSIXErrorDomain && $0.code == Int(ENOSPC))
+                || ($0.domain == NSCocoaErrorDomain && $0.code == CocoaError.fileWriteOutOfSpace.rawValue)
+        }
+        return isDiskFull
+            ? "Your Mac ran out of space. Photos copied before that are safe; free some space and import again to get the rest."
+            : nil
+    }
+
+    /// How many more bytes are needed to import `byteCount` of photos from `source`, or `nil` if they fit.
+    /// Counts space macOS can free by itself, as Finder does.
+    public static func spaceShortfall(forImporting byteCount: Int64, from source: URL?, into editingRoot: URL) -> Int64? {
+        let volume = try? editingRoot.resourceValues(forKeys: [.volumeIdentifierKey, .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey, .volumeSupportsFileCloningKey])
+        let sourceVolume = try? source?.resourceValues(forKeys: [.volumeIdentifierKey])
+        let isSameVolume = volume?.volumeIdentifier.flatMap { id in sourceVolume?.volumeIdentifier.map(id.isEqual) } ?? false
+        // Copies within one volume that supports cloning take no extra space.
+        if isSameVolume && volume?.volumeSupportsFileCloning == true { return nil }
+
+        // External drives report 0 for "important usage", so fall back to the plain figure there.
+        let important = volume?.volumeAvailableCapacityForImportantUsage ?? 0
+        guard let available = important > 0 ? important : volume?.volumeAvailableCapacity.map(Int64.init) else { return nil }
+        let headroom: Int64 = 1_000_000_000
+        let shortfall = byteCount + headroom - available
+        return shortfall > 0 ? shortfall : nil
     }
 
     // MARK: - Overlap Merge Helpers
@@ -404,15 +439,16 @@ public struct SDCardImportEngine: Sendable {
             return (canonicalExisting, currentRel)
         }
 
+        let moves = MoveTransaction(fm: fm)
         do {
-            try fm.moveItem(at: canonicalExisting, to: extendedEditingURL)
+            try moves.move(from: canonicalExisting, to: extendedEditingURL)
 
             if let oldJPEG, let newJPEG, oldJPEG.path != newJPEG.path {
                 let parent = newJPEG.deletingLastPathComponent()
                 if !fm.fileExists(atPath: parent.path) {
                     try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
                 }
-                try? fm.moveItem(at: oldJPEG, to: newJPEG)
+                try moves.move(from: oldJPEG, to: newJPEG)
             }
 
             if let oldFinal, let newFinal, oldFinal.path != newFinal.path {
@@ -420,12 +456,13 @@ public struct SDCardImportEngine: Sendable {
                 if !fm.fileExists(atPath: parent.path) {
                     try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
                 }
-                try? fm.moveItem(at: oldFinal, to: newFinal)
+                try moves.move(from: oldFinal, to: newFinal)
             }
 
             let newRel = PathMirrorService.relativePath(from: editingRoot, to: extendedEditingURL) ?? extendedLeafName
             return (extendedEditingURL, newRel)
         } catch {
+            moves.rollBack()
             return (canonicalExisting, currentRel)
         }
     }
@@ -449,73 +486,5 @@ public struct SDCardImportEngine: Sendable {
             counter += 1
         }
         return "\(baseName) (\(UUID().uuidString.prefix(6)))"
-    }
-
-    // MARK: - Duplicate Detection (O(1) Size Index + Streaming SHA-256)
-
-    private static func indexFilesBySize(in directory: URL) -> [Int64: [URL]] {
-        let fm = FileManager.default
-        guard let contents = try? fm.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return [:]
-        }
-        var index: [Int64: [URL]] = [:]
-        for url in contents {
-            guard SupportedMediaExtensions.isAllowedImageURL(url) else { continue }
-            let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-            guard vals?.isRegularFile == true, let size = vals?.fileSize else { continue }
-            index[Int64(size), default: []].append(url)
-        }
-        return index
-    }
-
-    private static func findIdenticalFile(to sourceURL: URL, in sizeIndex: [Int64: [URL]]) -> URL? {
-        guard let sizeVal = try? sourceURL.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
-            return nil
-        }
-        let size = Int64(sizeVal)
-        guard let candidates = sizeIndex[size], !candidates.isEmpty else { return nil }
-        guard let sourceHash = streamingSHA256(of: sourceURL) else { return nil }
-        for candidate in candidates {
-            if let candHash = streamingSHA256(of: candidate), candHash == sourceHash {
-                return candidate
-            }
-        }
-        return nil
-    }
-
-    /// Compares file sizes first (O(1)) and then streaming SHA-256 digests so even 100MB RAF files
-    /// are compared safely without loading the whole file into memory at once.
-    public static func filesAreIdentical(_ lhs: URL, _ rhs: URL) -> Bool {
-        let lhsSize = (try? lhs.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
-        let rhsSize = (try? rhs.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -2
-        guard lhsSize >= 0, lhsSize == rhsSize else { return false }
-
-        guard let h1 = streamingSHA256(of: lhs), let h2 = streamingSHA256(of: rhs) else {
-            return false
-        }
-        return h1 == h2
-    }
-
-    private static func streamingSHA256(of url: URL) -> Data? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-
-        var hasher = SHA256()
-        let chunkSize = 1024 * 1024 // 1 MB streaming chunks
-        do {
-            while true {
-                guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else {
-                    break
-                }
-                hasher.update(data: chunk)
-            }
-            return Data(hasher.finalize())
-        } catch {
-            return nil
-        }
     }
 }

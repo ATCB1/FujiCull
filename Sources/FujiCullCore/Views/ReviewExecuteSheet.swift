@@ -7,6 +7,7 @@ public struct ReviewExecuteSheet: View {
 
     @ViewState private var conflictStrategy: ConflictResolutionStrategy = .requireManualResolution
     @ViewState private var showOperationDetails: Bool = false
+    @ViewState private var isShowingUndo: Bool = false
 
     public init(viewModel: CullingViewModel) {
         self.viewModel = viewModel
@@ -14,7 +15,9 @@ public struct ReviewExecuteSheet: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            if let result = viewModel.multiExecutionResult {
+            if isShowingUndo {
+                UndoExecutionView(viewModel: viewModel, onClose: { dismiss() })
+            } else if let result = viewModel.multiExecutionResult {
                 postRunSummaryView(result: result)
             } else if viewModel.isExecutingBatch {
                 executingProgressView
@@ -29,7 +32,7 @@ public struct ReviewExecuteSheet: View {
         .frame(width: 680)
         .background(CullTheme.surfaceBackground)
         .preferredColorScheme(viewModel.appearanceMode.preferredColorScheme)
-        .interactiveDismissDisabled(viewModel.isExecutingBatch)
+        .interactiveDismissDisabled(viewModel.isExecutingBatch || viewModel.isUndoingExecution)
     }
 
     // MARK: - Phase 1: Confirmation & Pre-Flight Review (Single or Multi-Folder)
@@ -468,6 +471,14 @@ public struct ReviewExecuteSheet: View {
         Divider().overlay(CullTheme.hairlineBorder)
 
         HStack {
+            if viewModel.canUndoExecution {
+                Button("Undo…") {
+                    isShowingUndo = true
+                }
+                Text("Also in the File menu, until your next run.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(CullTheme.mutedText)
+            }
             Spacer()
             Button("Done") {
                 dismiss()
@@ -563,19 +574,16 @@ public struct ReviewExecuteSheet: View {
         )
     }
 
+    /// The words after the misc total: what kind of export it is, or a breakdown when there are several kinds.
     private func miscCountDetail(plan: MultiFolderExecutionPlan) -> String {
-        if plan.totalExportsToMiscCount == 0 { return "JPEGs" }
-        var parts: [String] = []
-        if plan.jpegsMovingToMiscUntouchedCount > 0 {
-            parts.append("\(plan.jpegsMovingToMiscUntouchedCount) direct")
-        }
-        if plan.jpegsCompressingToMiscCount > 0 {
-            parts.append("\(plan.jpegsCompressingToMiscCount) JPEG→misc")
-        }
-        if plan.rawsConvertingToMiscCount > 0 {
-            parts.append("\(plan.rawsConvertingToMiscCount) RAW→misc")
-        }
-        return parts.joined(separator: ", ")
+        let kinds = [
+            (count: plan.jpegsMovingToMiscUntouchedCount, name: "direct"),
+            (count: plan.jpegsCompressingToMiscCount, name: "JPEG→misc"),
+            (count: plan.rawsConvertingToMiscCount, name: "RAW→misc")
+        ].filter { $0.count > 0 }
+        guard let first = kinds.first else { return "JPEGs" }
+        guard kinds.count > 1 else { return first.name }
+        return "(" + kinds.map { "\($0.count) \($0.name)" }.joined(separator: ", ") + ")"
     }
 
     private func miscResultSummaryLabel(result: MultiFolderBatchExecutionResult) -> String {

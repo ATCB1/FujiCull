@@ -556,9 +556,13 @@ public struct ImportExecutionResult: Sendable {
     public let skippedConflictCount: Int
     public let importedFolders: [ImportedFolderSummary]
     public let failures: [ImportCopyFailure]
+    /// Shots whose every file is now in the library.
+    public let completedItemIDs: Set<String>
+    /// True when the user stopped the import before it finished.
+    public let wasCancelled: Bool
 
     public var allSucceeded: Bool {
-        failures.isEmpty && skippedConflictCount == 0
+        failures.isEmpty && skippedConflictCount == 0 && !wasCancelled
     }
 }
 

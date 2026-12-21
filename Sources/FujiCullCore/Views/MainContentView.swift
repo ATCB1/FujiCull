@@ -274,6 +274,9 @@ public struct MainContentView: View {
         .sheet(isPresented: $viewModel.showReviewSheet) {
             ReviewExecuteSheet(viewModel: viewModel)
         }
+        .sheet(isPresented: $viewModel.showUndoExecutionSheet) {
+            UndoExecutionSheet(viewModel: viewModel)
+        }
         .sheet(isPresented: $viewModel.showSettingsSheet) {
             SettingsSheet(viewModel: viewModel)
         }

@@ -77,6 +77,7 @@ public struct EditingFolderSidebarView: View {
                 .buttonStyle(.plain)
                 .disabled(viewModel.isRefreshingWorkspace)
                 .help("Refresh Folders & Library (⌘R)")
+                .accessibilityLabel("Refresh Folders & Library")
 
                 Button {
                     resignSearchFocus()
@@ -90,6 +91,7 @@ public struct EditingFolderSidebarView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Hide Editing Folders Sidebar")
+                .accessibilityLabel("Hide Editing Folders Sidebar")
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -128,6 +130,7 @@ public struct EditingFolderSidebarView: View {
                         }
                         .buttonStyle(.plain)
                         .help("Clear filter & return focus to viewer")
+                        .accessibilityLabel("Clear filter & return focus to viewer")
                     }
                 }
                 .padding(.horizontal, 8)
@@ -412,6 +415,7 @@ public struct EditingFolderSidebarView: View {
                 .padding(.top, 5)
                 .padding(.trailing, 5)
                 .help("Rename / Edit Description…")
+                .accessibilityLabel("Rename / Edit Description")
             }
         }
         .onHover { hovering in

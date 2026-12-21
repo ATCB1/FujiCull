@@ -335,6 +335,7 @@ public struct GalleryView: View {
                     .font(.system(size: 9))
                     .foregroundStyle(CullTheme.mutedText)
                 Slider(value: $thumbnailWidth, in: 140...340)
+                    .accessibilityLabel("Thumbnail size")
                     .controlSize(.mini)
                     .frame(width: 100)
                 Image(systemName: "photo")
@@ -534,6 +535,16 @@ private struct GalleryTileView: View {
         }
         .onTapGesture(count: 1) {
             onSelect()
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(item.pair.spokenDescription(flag: flag))
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(.default, onSelect)
+        .accessibilityAction(named: "Open in Viewer", onOpenInViewer)
+        .accessibilityActions {
+            if item.burstGroup != nil {
+                Button(item.isCollapsedBurstStack ? "Expand burst stack" : "Collapse burst stack", action: onToggleBurstCollapse)
+            }
         }
         .task(id: "\(item.pair.thumbnailSourceURL?.path ?? "")-\(requestPixelSize)-\(cacheGeneration)") {
             guard let sourceURL = item.pair.thumbnailSourceURL else {

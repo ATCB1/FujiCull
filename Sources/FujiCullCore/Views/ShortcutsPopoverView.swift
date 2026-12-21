@@ -21,7 +21,8 @@ public struct ShortcutsPopoverView: View {
                 ("5", "Keep JPEG Misc (3–4 MB smart export to misc/)"),
                 ("6", "Keep RAW Misc (convert RAW → 3–4 MB JPEG in misc/)"),
                 ("0 / Delete", "Clear Flag (reset to Unreviewed)"),
-                ("⌘Z / ⇧⌘Z", "Undo / Redo last flag change")
+                ("⌘Z / ⇧⌘Z", "Undo / Redo last flag change"),
+                ("⌥⌘Z", "Undo the last Execute (puts files back)")
             ])
 
             shortcutSection("Viewer, Gallery & Compare Modes", items: [

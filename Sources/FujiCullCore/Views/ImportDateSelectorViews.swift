@@ -5,30 +5,34 @@ import SwiftUI
 
 /// Attaches to the hosting `NSWindow` of the resizable Importer window so minimum dimensions,
 /// appearance mode, and resized window dimensions persist cleanly across sessions.
+///
+/// SwiftUI keeps this window's view alive after it is closed, so closing has to be observed here.
 public struct ImportWindowConfigurator: NSViewRepresentable {
     public let minSize: NSSize
     public let appearanceMode: AppAppearanceMode
     public let onSizeChanged: (CGSize) -> Void
+    public let onClosed: () -> Void
 
     public init(
         minSize: NSSize = NSSize(width: 860, height: 600),
         appearanceMode: AppAppearanceMode,
-        onSizeChanged: @escaping (CGSize) -> Void
+        onSizeChanged: @escaping (CGSize) -> Void,
+        onClosed: @escaping () -> Void = {}
     ) {
         self.minSize = minSize
         self.appearanceMode = appearanceMode
         self.onSizeChanged = onSizeChanged
+        self.onClosed = onClosed
     }
 
     public func makeCoordinator() -> Coordinator {
-        Coordinator(onSizeChanged: onSizeChanged)
+        Coordinator(onSizeChanged: onSizeChanged, onClosed: onClosed)
     }
 
     public func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        DispatchQueue.main.async { [weak view] in
-            guard let window = view?.window else { return }
-            configure(window: window, coordinator: context.coordinator)
+        let view = WindowAttachmentView()
+        view.onAttached = { [coordinator = context.coordinator] window in
+            configure(window: window, coordinator: coordinator)
         }
         return view
     }
@@ -53,39 +57,63 @@ public struct ImportWindowConfigurator: NSViewRepresentable {
         window.makeKeyAndOrderFront(nil)
     }
 
+    /// Reports the window once there is one: SwiftUI creates this view well before putting it in a window.
+    private final class WindowAttachmentView: NSView {
+        var onAttached: ((NSWindow) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            // After the current layout pass, since the handler brings the window to the front.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let window = self.window else { return }
+                self.onAttached?(window)
+            }
+        }
+    }
+
     @MainActor
     public final class Coordinator: NSObject {
         var onSizeChanged: (CGSize) -> Void
+        private let onClosed: () -> Void
         private weak var observedWindow: NSWindow?
-        nonisolated(unsafe) private var observer: NSObjectProtocol?
+        nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
-        init(onSizeChanged: @escaping (CGSize) -> Void) {
+        init(
+            onSizeChanged: @escaping (CGSize) -> Void,
+            onClosed: @escaping () -> Void
+        ) {
             self.onSizeChanged = onSizeChanged
+            self.onClosed = onClosed
         }
 
         func observe(window: NSWindow) {
             guard observedWindow !== window else { return }
-            if let observer {
-                NotificationCenter.default.removeObserver(observer)
-            }
+            observers.forEach(NotificationCenter.default.removeObserver)
             observedWindow = window
-            observer = NotificationCenter.default.addObserver(
-                forName: NSWindow.didEndLiveResizeNotification,
-                object: window,
-                queue: .main
-            ) { [weak self] _ in
+            observers = [
+                on(NSWindow.didEndLiveResizeNotification, of: window) { coordinator in
+                    guard let window = coordinator.observedWindow else { return }
+                    coordinator.onSizeChanged(window.contentLayoutRect.size)
+                },
+                on(NSWindow.willCloseNotification, of: window) { $0.onClosed() }
+            ]
+        }
+
+        private func on(
+            _ name: Notification.Name,
+            of window: NSWindow,
+            perform action: @escaping @MainActor (Coordinator) -> Void
+        ) -> NSObjectProtocol {
+            NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, let window = self.observedWindow else { return }
-                    let size = window.contentLayoutRect.size
-                    self.onSizeChanged(size)
+                    guard let self else { return }
+                    action(self)
                 }
             }
         }
 
         deinit {
-            if let observer {
-                NotificationCenter.default.removeObserver(observer)
-            }
+            observers.forEach(NotificationCenter.default.removeObserver)
         }
     }
 }
@@ -326,6 +354,7 @@ public struct VerticalDateRollerView: View {
                     .buttonStyle(.plain)
                     .disabled(activeSlotIndex <= 0)
                     .help("Previous date window")
+                    .accessibilityLabel("Previous date window")
 
                     Button {
                         showCalendarPopover.toggle()
@@ -345,6 +374,7 @@ public struct VerticalDateRollerView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Open expanded month calendar")
+                    .accessibilityLabel("Open expanded month calendar")
 
                     Button {
                         step(by: 1, proxy: scrollProxy)
@@ -365,6 +395,7 @@ public struct VerticalDateRollerView: View {
                     .buttonStyle(.plain)
                     .disabled(activeSlotIndex >= slots.count - 1)
                     .help("Next date window")
+                    .accessibilityLabel("Next date window")
                 }
             }
             .onAppear {
@@ -634,6 +665,7 @@ public struct PhotoMonthCalendarView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Previous month")
+                .accessibilityLabel("Previous month")
 
                 Spacer()
 
@@ -705,6 +737,7 @@ public struct PhotoMonthCalendarView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Next month")
+                .accessibilityLabel("Next month")
             }
 
             // Quick month jump chips when photos span multiple months
@@ -1119,6 +1152,7 @@ public struct EditableDateRangeControl: View {
             }
             .buttonStyle(.plain)
             .help("Open custom date range calendar")
+            .accessibilityLabel("Open custom date range calendar")
 
             Button {
                 popoverFocusField = .start

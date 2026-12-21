@@ -261,6 +261,8 @@ public struct FinalLibraryView: View {
                                 .foregroundStyle(CullTheme.mutedText)
                         }
                         .buttonStyle(.plain)
+                        .help("Clear search")
+                        .accessibilityLabel("Clear search")
                     }
                 }
                 .padding(.horizontal, 8)
@@ -313,6 +315,7 @@ public struct FinalLibraryView: View {
                         .font(.system(size: 9))
                         .foregroundStyle(CullTheme.mutedText)
                     Slider(value: $libraryVM.thumbnailWidth, in: 130...320)
+                        .accessibilityLabel("Thumbnail size")
                         .controlSize(.mini)
                         .frame(width: 84)
                     Image(systemName: "photo")
@@ -373,6 +376,7 @@ public struct FinalLibraryView: View {
                 .buttonStyle(.plain)
                 .disabled(libraryVM.isScanning || mainVM.isRefreshingWorkspace)
                 .help("Refresh Folders & Library (⌘R)")
+                .accessibilityLabel("Refresh Folders & Library")
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
@@ -440,6 +444,8 @@ public struct FinalLibraryView: View {
                                 .background(RoundedRectangle(cornerRadius: 5).fill(CullTheme.elevatedSurface))
                         }
                         .buttonStyle(.plain)
+                        .help("Previous photo (←)")
+                        .accessibilityLabel("Previous photo")
 
                         Button {
                             libraryVM.selectNextLightbox()
@@ -449,6 +455,8 @@ public struct FinalLibraryView: View {
                                 .background(RoundedRectangle(cornerRadius: 5).fill(CullTheme.elevatedSurface))
                         }
                         .buttonStyle(.plain)
+                        .help("Next photo (→)")
+                        .accessibilityLabel("Next photo")
                     }
 
                     // Library Zoom Controls (- / Fit / +) matching Cull viewer
@@ -471,6 +479,7 @@ public struct FinalLibraryView: View {
                         }
                         .buttonStyle(.plain)
                         .help("Zoom Out (-, down to 50% of Fit)")
+                        .accessibilityLabel("Zoom Out")
 
                         Button {
                             libraryVM.toggleLightboxFitAndOneToOne()
@@ -512,6 +521,7 @@ public struct FinalLibraryView: View {
                         }
                         .buttonStyle(.plain)
                         .help("Zoom In (+)")
+                        .accessibilityLabel("Zoom In")
                     }
 
                     Button {
@@ -555,6 +565,7 @@ public struct FinalLibraryView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Toggle Metadata Inspector (I)")
+                    .accessibilityLabel("Toggle Metadata Inspector")
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
@@ -784,6 +795,10 @@ private struct LibraryPhotoCard: View {
         .contentShape(Rectangle())
         .onHover { isHovering = $0 }
         .onTapGesture(perform: onOpen)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(item.baseName), \(item.shootFolderLabel)")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(.default, onOpen)
         .contextMenu {
             Button("Open Full View", action: onOpen)
             Button("Reveal in Finder", action: onRevealInFinder)
@@ -867,6 +882,10 @@ private struct LibraryFilmstripThumb: View {
         )
         .contentShape(Rectangle())
         .onTapGesture(perform: onSelect)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(item.baseName)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(.default, onSelect)
         .task(id: "\(item.url.path)-\(cacheGeneration)") {
             if let cached = imagePipeline.cachedThumbnail(for: item.url, maxPixelSize: 220) {
                 thumb = cached

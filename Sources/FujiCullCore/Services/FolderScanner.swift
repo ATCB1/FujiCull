@@ -303,9 +303,15 @@ public struct FolderScanner: Sendable {
         return listCandidateShootFolderEntries(context: context).map(\.url)
     }
 
+    /// Editor catalogues are folders on disk but never shoots. macOS only reports them as packages while the app that
+    /// made them is installed.
+    private static let catalogueExtensions: Set<String> = [
+        "lrdata", "lrcat-data", "lrlibrary", "cocatalog", "cosessiondb", "photoslibrary"
+    ]
+
     private func listCandidateShootFolderEntries(context: CanonicalEditingContext) -> [CandidateFolderEntry] {
         let fm = FileManager.default
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isHiddenKey, .isSymbolicLinkKey]
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isHiddenKey, .isSymbolicLinkKey, .isPackageKey]
         let keySet = Set(keys)
 
         guard let enumerator = fm.enumerator(
@@ -320,6 +326,10 @@ public struct FolderScanner: Sendable {
         for case let url as URL in enumerator {
             let values = try? url.resourceValues(forKeys: keySet)
             guard values?.isDirectory == true, values?.isHidden != true else { continue }
+            if values?.isPackage == true || Self.catalogueExtensions.contains(url.pathExtension.lowercased()) {
+                enumerator.skipDescendants()
+                continue
+            }
 
             let canonicalURL = values?.isSymbolicLink == true
                 ? PathMirrorService.canonicalDirectoryURL(url)

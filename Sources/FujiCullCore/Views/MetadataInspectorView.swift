@@ -71,6 +71,7 @@ public struct MetadataInspectorView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Customize Metadata Fields")
+                .accessibilityLabel("Customize Metadata Fields")
                 .popover(isPresented: $showCustomizePopover, arrowEdge: .leading) {
                     customizeFieldsPopover
                 }
@@ -83,6 +84,7 @@ public struct MetadataInspectorView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Hide Metadata Inspector (I)")
+                .accessibilityLabel("Hide Metadata Inspector")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
