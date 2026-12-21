@@ -2,7 +2,14 @@
 
 Native macOS 14+ photo culling, Final Photo Library browser, and SD-card importing application built in Swift and SwiftUI (Swift Package Manager, zero third-party dependencies) for comparing and sorting Fujifilm RAW+JPEG pairs prior to editing in Lightroom Classic.
 
-## Key Features (V3.4)
+## Key Features (V3.5)
+
+- **File Safety & Undo (V3.5)**:
+  - **Undo Last Execute (`⌥⌘Z`)**: brings files back from the macOS Trash and `FINAL/`, restores folder names and re-stages the flags. Available from the results screen and the File menu until the next run, including after quitting.
+  - Execute never trashes the last remaining copy of a shot, keeps flags on shots outside the current run, and moves Lightroom `.xmp` sidecars together with their RAW. Unreadable `.cull_state.json` files are set aside instead of overwritten.
+  - Import copies to a hidden temporary file, checks it against the card (SHA-256), then renames it into place, so a pulled card or full disk never leaves a half-written photo. RAW and JPEG always end up with the same number, and photos locked in camera arrive unlocked.
+  - The importer remembers what it has already copied: earlier shots are badged **Imported** and left unselected. It opens the card automatically when there is only one, warns when space is short, and can stop part-way or eject the card when done.
+  - Folder rename and merge either finish completely or put everything back.
 
 - **High-Throughput Performance & Stability (V3.4)**:
   - **Decode & Disk Cache Pipeline**: Process-wide shared bounded RAW decode pool (`BoundedDecodePool.shared`), waiter ref-counting for shared in-flight decodes (cancelling a prefetch or duplicate waiter never aborts an active viewer decode), asynchronous low-priority proxy disk-cache writes off the foreground display path, direction- & viewer-mode-aware prefetching (`.jpegOnly` skips RAW decode/prefetch; `.rawOnly` skips JPEG decode/prefetch), cached `FileFingerprint` reuse, and faster smart JPEG compression (`0.82` initial probe + `autoreleasepool` scoping + `FileHandle` leak fix).
@@ -58,6 +65,14 @@ swift build -c release
 swift run -c release
 ```
 
+### Test
+
+```bash
+./scripts/test.sh
+```
+
+Works with only the Command Line Tools installed; accepts `swift test` options such as `--filter`. The tests leave a few tiny dummy files in the macOS Trash.
+
 ### Install as a Regular macOS App (`/Applications/FujiCull.app`)
 
 ```bash
@@ -83,6 +98,7 @@ swift run -c release
 | `6` | Stage **Keep RAW Misc** (convert RAW → JPEG in `FINAL/<relativePath>/misc/`) |
 | `0` / `Delete` | Clear staged / confirmed flag (Unreviewed) |
 | `⌘Z` / `⇧⌘Z` | Undo / Redo last flag change |
+| `⌥⌘Z` | **Undo Last Execute** (restore files, folder names & flags) |
 | `G` | Toggle Full-Window **Gallery View** |
 | `Enter` | Open selected Gallery photo in detailed viewer |
 | `Q` / `W` / `E` / `R` | RAW Only / JPEG Only / Split View / Continuous Wipe |

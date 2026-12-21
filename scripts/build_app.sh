@@ -9,8 +9,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="FujiCull"
 BUNDLE_ID="com.fujicull.app"
-VERSION="3.4"
-BUILD_NUM="7"
+VERSION="3.5"
+BUILD_NUM="8"
 INSTALL=false
 
 for arg in "$@"; do
@@ -53,6 +53,8 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
 cp "$EXECUTABLE" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+# Debug symbols contain this Mac's folder paths, which have no place in a public download.
+strip -S "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 cp "$ICON_ICNS" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 
